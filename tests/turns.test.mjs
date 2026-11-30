@@ -28,18 +28,21 @@ function fixture() {
   const files = new Map();
   const reads = [];
   let clock = epoch;
+  let inode = 0;
+  let failRead = false;
   const fileAt = file => {
     if (!files.has(file)) throw new Error('missing offline transcript');
     return files.get(file);
   };
   const fs = {
     statSync(file) {
-      const { bytes, mtimeMs } = fileAt(file);
-      return { size: bytes.length, mtimeMs };
+      const { bytes, mtimeMs, ctimeMs, ino } = fileAt(file);
+      return { size: bytes.length, mtimeMs, ctimeMs, ino, dev: 1 };
     },
     openSync(file) { fileAt(file); return file; },
     readSync(file, buffer, offset, length, position) {
       reads.push({ file, length, position });
+      if (failRead) { failRead = false; throw new Error('offline read failure'); }
       return fileAt(file).bytes.copy(buffer, offset, position, position + length);
     },
     closeSync() {},
@@ -57,13 +60,18 @@ function fixture() {
   const { turnState, transcriptPath } = module.exports;
   return {
     turnState, transcriptPath, reads,
-    write(sessionId, records, project = cwd, mtimeMs = ++clock) {
+    write(sessionId, records, project = cwd, mtimeMs = clock + 1, ctimeMs = ++clock) {
       const text = typeof records === 'string' ? records
         : records.map(record => JSON.stringify(record)).join('\n') + '\n';
-      files.set(transcriptPath(sessionId, project), { bytes: Buffer.from(text), mtimeMs });
+      const file = transcriptPath(sessionId, project);
+      files.set(file, {
+        bytes: Buffer.from(text), mtimeMs, ctimeMs,
+        ino: files.get(file)?.ino ?? ++inode,
+      });
       return mtimeMs;
     },
     remove(sessionId, project = cwd) { files.delete(transcriptPath(sessionId, project)); },
+    failNextRead() { failRead = true; },
   };
 }
 
@@ -140,6 +148,47 @@ test('equal timestamps preserve append order within a turn', () => {
   expectState(f.turnState('equal', cwd), 1, true);
 });
 
+test('an undated latest turn is unknown instead of reviving an older completion', () => {
+  const f = fixture();
+  for (const timestamp of [undefined, 'invalid-date']) {
+    const undated = assistant(2, 'tool_use', { timestamp });
+    f.write('undated', [undated, assistant(3, 'end_turn')]);
+    expectState(f.turnState('undated', cwd), 3, false);
+    f.write('undated', [assistant(3, 'end_turn'), undated]);
+    assert.equal(f.turnState('undated', cwd), null);
+    f.write('undated', [undated]);
+    assert.equal(f.turnState('undated', cwd), null);
+  }
+});
+
+test('JSON whitespace and CRLF do not alter assistant or sidechain filtering', () => {
+  const f = fixture();
+  const spaced = record => '  ' + JSON.stringify(record).replace(/":/g, '": ');
+  f.write('spaced', spaced(assistant(1, 'tool_use')) + '\r\n');
+  expectState(f.turnState('spaced', cwd), 1, true);
+  f.write('spaced', [assistant(2, 'end_turn'),
+    assistant(3, 'tool_use', { isSidechain: true }),
+    { ...interruption(4), isSidechain: true }].map(spaced).join('\r\n'));
+  expectState(f.turnState('spaced', cwd), 2, false);
+});
+
+test('only user text interruptions end a turn, including text block content', () => {
+  const f = fixture();
+  const marker = '[Request interrupted by user]';
+  f.write('text-block', [assistant(1, 'tool_use'), {
+    ...interruption(2), message: { content: [{ type: 'text', text: marker }] },
+  }]);
+  expectState(f.turnState('text-block', cwd), 2, false, true);
+  for (const unrelated of [
+    { type: 'progress', timestamp: new Date(epoch + 3000).toISOString(), data: marker },
+    { ...interruption(3), message: { content: [{ type: 'tool_result', content: marker }] } },
+    { ...interruption(3), message: { content: 'ordinary user text' }, metadata: marker },
+  ]) {
+    f.write('unrelated', [assistant(2, 'tool_use'), unrelated]);
+    expectState(f.turnState('unrelated', cwd), 2, true);
+  }
+});
+
 test('sidechain, bookkeeping and malformed records do not change the main turn', () => {
   const f = fixture();
   const records = [assistant(2, 'end_turn'), assistant(3, 'tool_use', { isSidechain: true }),
@@ -206,6 +255,54 @@ test('a missing transcript clears cached state before same-metadata recreation',
   assert.equal(f.turnState('recreated', cwd), null);
   f.write('recreated', [assistant(1, 'tool_use')], cwd, epoch);
   expectState(f.turnState('recreated', cwd), 1, true);
+});
+
+test('unobserved path recreation invalidates cached state even with reused timestamps', () => {
+  const f = fixture();
+  f.write('replaced', [assistant(9, 'end_turn')], cwd, epoch, epoch);
+  expectState(f.turnState('replaced', cwd), 9, false);
+  // No poll observes the missing path. All timestamps can collide at filesystem
+  // resolution; the new file identity still distinguishes the replacement.
+  f.remove('replaced');
+  f.write('replaced', [assistant(1, 'tool_use')], cwd, epoch, epoch);
+  expectState(f.turnState('replaced', cwd), 1, true);
+  assert.equal(f.reads.length, 2);
+});
+
+test('same-size rewrites with preserved mtime invalidate cached state and cached null', () => {
+  const f = fixture();
+  f.write('rewrite', [assistant(9, 'end_turn')], cwd, epoch);
+  expectState(f.turnState('rewrite', cwd), 9, false);
+  f.write('rewrite', [assistant(1, 'tool_use')], cwd, epoch);
+  expectState(f.turnState('rewrite', cwd), 1, true);
+  const valid = JSON.stringify(assistant(2, 'end_turn')) + '\n';
+  f.write('rewrite', valid.replace('{', '!'), cwd, epoch);
+  assert.equal(f.turnState('rewrite', cwd), null);
+  f.write('rewrite', valid, cwd, epoch);
+  expectState(f.turnState('rewrite', cwd), 2, false);
+  assert.equal(f.reads.length, 4);
+});
+
+test('transient read failures return unknown and retry without a metadata change', () => {
+  const f = fixture();
+  f.write('retry', [assistant(1, 'end_turn')]);
+  f.failNextRead();
+  assert.equal(f.turnState('retry', cwd), null);
+  expectState(f.turnState('retry', cwd), 1, false);
+  assert.equal(f.reads.length, 2);
+});
+
+test('a partial last line is ignored until complete, including interruption records', () => {
+  const f = fixture();
+  for (const record of [assistant(2, 'tool_use'), interruption(2)]) {
+    const prefix = JSON.stringify(assistant(1, 'end_turn')) + '\n';
+    const line = JSON.stringify(record);
+    f.write('partial', prefix + line.slice(0, -1));
+    expectState(f.turnState('partial', cwd), 1, false);
+    // A valid final JSON record does not require a trailing newline.
+    f.write('partial', prefix + line);
+    expectState(f.turnState('partial', cwd), 2, record.type === 'assistant', record.type === 'user');
+  }
 });
 
 test('tail reads stay bounded and skip a partial first record', () => {

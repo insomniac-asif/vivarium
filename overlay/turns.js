@@ -17,7 +17,7 @@ const PROJECTS = path.join(os.homedir(), '.claude', 'projects');
 const DONE = new Set(['end_turn', 'stop_sequence', 'max_tokens', 'refusal']);
 const TAIL = 64 * 1024;
 
-const cache = new Map();   // transcript path -> { size, mtime, state }
+const cache = new Map();   // transcript path -> { size, mtime, ctime, dev, ino, state }
 
 // Claude Code names a project directory after the working directory with every
 // character that is not a letter or digit replaced by a dash.
@@ -38,16 +38,28 @@ function scan(text) {
   const lines = text.split('\n');
   let state = null;
   for (let i = lines.length - 1; i >= 0; i--) {
-    const line = lines[i];
-    if (!line || line[0] !== '{') continue;          // also drops the partial first line
-    // a subagent's transcript is interleaved here; it is not the session's turn
-    if (line.indexOf('"isSidechain":true') >= 0) continue;
-    const isAssistant = line.indexOf('"type":"assistant"') >= 0;
-    // an interrupted turn ends without an assistant record
-    if (!isAssistant && line.indexOf('[Request interrupted by user]') < 0) continue;
+    const line = lines[i].trim();
+    if (!line || line[0] !== '{') continue;
     let o;
-    try { o = JSON.parse(line); } catch { continue; }
-    const finishedAt = Date.parse(o.timestamp) || 0;
+    try { o = JSON.parse(line); } catch { continue; } // includes partial lines
+    // Parse fields rather than matching JSON formatting. A subagent's
+    // transcript is interleaved here; it is not the session's turn.
+    if (o.isSidechain === true) continue;
+    const isAssistant = o.type === 'assistant' && o.message && typeof o.message === 'object';
+    const content = o.message && o.message.content;
+    const marker = '[Request interrupted by user]';
+    // An interrupted turn ends without an assistant record. Quoted markers
+    // in bookkeeping, metadata or tool results are not user interruptions.
+    const interrupted = o.type === 'user' && (content === marker ||
+      (Array.isArray(content) && content.some(part => part && part.type === 'text' && part.text === marker)));
+    if (!isAssistant && !interrupted) continue;
+    const finishedAt = Date.parse(o.timestamp);
+    // An undated latest event cannot be ordered against an older completion.
+    // Report unknown; undated records before a dated event can be ignored.
+    if (!Number.isFinite(finishedAt)) {
+      if (!state) return null;
+      continue;
+    }
     // Late or duplicate records must not replace a newer turn. Scanning back
     // to front keeps append order as the tiebreaker for equal timestamps.
     if (state && state.finishedAt >= finishedAt) continue;
@@ -55,7 +67,6 @@ function scan(text) {
       state = { finishedAt, inFlight: false, interrupted: true };
       continue;
     }
-    if (o.type !== 'assistant' || !o.message) continue;
     const reason = o.message.stop_reason;
     state = {
       finishedAt,
@@ -75,13 +86,16 @@ function turnState(sessionId, cwd) {
   let st;
   try { st = fs.statSync(file); } catch { cache.delete(file); return null; }
   const hit = cache.get(file);
-  if (hit && hit.size === st.size && hit.mtime === st.mtimeMs) return hit.state;
+  // A replaced path or same-size rewrite can preserve mtime. Identity and
+  // change time prevent it from inheriting the previous file's cached state.
+  if (hit && hit.size === st.size && hit.mtime === st.mtimeMs &&
+      hit.ctime === st.ctimeMs && hit.dev === st.dev && hit.ino === st.ino) return hit.state;
   let state = null;
-  try { state = scan(readTail(file, st.size)); } catch {}
+  try { state = scan(readTail(file, st.size)); } catch { cache.delete(file); return null; }
   // when the file last grew: a session that has written since it asked for
   // something has moved on from asking
   if (state) state.writtenAt = st.mtimeMs;
-  cache.set(file, { size: st.size, mtime: st.mtimeMs, state });
+  cache.set(file, { size: st.size, mtime: st.mtimeMs, ctime: st.ctimeMs, dev: st.dev, ino: st.ino, state });
   return state;
 }
 
