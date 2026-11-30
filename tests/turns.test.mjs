@@ -24,7 +24,7 @@ function interruption(seconds) {
 
 // Execute the real module with only an in-memory transcript filesystem. Never
 // consult the user's home, transcripts, hooks, Electron, or a live service.
-function fixture() {
+function fixture({ pathModule = path, home = '/offline-home', fileIds = true } = {}) {
   const files = new Map();
   const reads = [];
   let clock = epoch;
@@ -37,7 +37,7 @@ function fixture() {
   const fs = {
     statSync(file) {
       const { bytes, mtimeMs, ctimeMs, ino } = fileAt(file);
-      return { size: bytes.length, mtimeMs, ctimeMs, ino, dev: 1 };
+      return { size: bytes.length, mtimeMs, ctimeMs, ino: fileIds ? ino : 0, dev: fileIds ? 1 : 0 };
     },
     openSync(file) { fileAt(file); return file; },
     readSync(file, buffer, offset, length, position) {
@@ -52,8 +52,8 @@ function fixture() {
     module, Buffer,
     require(name) {
       if (name === 'fs') return fs;
-      if (name === 'path') return path;
-      if (name === 'os') return { homedir: () => '/offline-home' };
+      if (name === 'path') return pathModule;
+      if (name === 'os') return { homedir: () => home };
       throw new Error('unexpected dependency: ' + name);
     },
   }, { filename: 'overlay/turns.js' });
@@ -151,13 +151,48 @@ test('equal timestamps preserve append order within a turn', () => {
 test('an undated latest turn is unknown instead of reviving an older completion', () => {
   const f = fixture();
   for (const timestamp of [undefined, 'invalid-date']) {
-    const undated = assistant(2, 'tool_use', { timestamp });
-    f.write('undated', [undated, assistant(3, 'end_turn')]);
-    expectState(f.turnState('undated', cwd), 3, false);
-    f.write('undated', [assistant(3, 'end_turn'), undated]);
-    assert.equal(f.turnState('undated', cwd), null);
-    f.write('undated', [undated]);
-    assert.equal(f.turnState('undated', cwd), null);
+    for (const record of [assistant(2, 'tool_use'), interruption(2)]) {
+      const undated = { ...record, timestamp };
+      f.write('undated', [undated, assistant(3, 'end_turn')]);
+      expectState(f.turnState('undated', cwd), 3, false);
+      f.write('undated', [assistant(3, 'end_turn'), undated]);
+      assert.equal(f.turnState('undated', cwd), null);
+      const reads = f.reads.length;
+      assert.equal(f.turnState('undated', cwd), null);
+      assert.equal(f.reads.length, reads);
+      // A later dated turn invalidates cached unknown without reviving the old turn.
+      f.write('undated', [assistant(3, 'end_turn'), undated, assistant(4, 'tool_use')]);
+      expectState(f.turnState('undated', cwd), 4, true);
+      f.write('undated', [undated]);
+      assert.equal(f.turnState('undated', cwd), null);
+      f.write('undated', '');
+      assert.equal(f.turnState('undated', cwd), null);
+      f.write('undated', [assistant(1, 'end_turn')]);
+      expectState(f.turnState('undated', cwd), 1, false);
+    }
+  }
+});
+
+test('undated non-turn records cannot hide an earlier dated completion', () => {
+  const f = fixture();
+  const marker = '[Request interrupted by user]';
+  for (const timestamp of [undefined, 'invalid-date']) {
+    for (const record of [
+      { type: 'progress', data: marker },
+      { type: 'user', message: { content: 'ordinary user text' } },
+      { type: 'user', message: { content: [{ type: 'tool_result', content: marker }] } },
+      { type: 'assistant', message: null },
+      { type: 'assistant', message: marker },
+      assistant(3, 'tool_use', { isSidechain: true }),
+      { ...interruption(3), isSidechain: true },
+    ]) {
+      f.write('non-turn', [assistant(2, 'end_turn'), { ...record, timestamp }]);
+      const completed = f.turnState('non-turn', cwd);
+      expectState(completed, 2, false);
+      const reads = f.reads.length;
+      assert.equal(f.turnState('non-turn', cwd), completed);
+      assert.equal(f.reads.length, reads);
+    }
   }
 });
 
@@ -197,6 +232,38 @@ test('sidechain, bookkeeping and malformed records do not change the main turn',
   expectState(f.turnState('main-chain', cwd), 2, false);
 });
 
+test('malformed message shapes and nested field names do not identify turn events', () => {
+  const f = fixture();
+  const marker = '[Request interrupted by user]';
+  for (const record of [
+    {},
+    { type: 'assistant' },
+    { type: 'assistant', message: null },
+    { type: 'assistant', message: 1 },
+    { type: 'assistant', message: marker },
+    { type: 'user', message: null },
+    { type: 'system', message: { content: marker } },
+    { type: 'progress', data: { type: 'assistant' }, message: { content: marker } },
+    { type: 'user', message: { content: { type: 'text', text: marker } } },
+    { type: 'user', message: { content: [null, 1, {},
+      { type: 'text', text: marker + ' quoted' }, { type: 'tool_result', content: marker }] } },
+  ]) {
+    f.write('malformed', [assistant(1, 'tool_use'), {
+      ...record, timestamp: new Date(epoch + 2000).toISOString(),
+    }]);
+    expectState(f.turnState('malformed', cwd), 1, true);
+  }
+  // Only the top-level sidechain flag can exclude a main-chain assistant.
+  f.write('nested', [assistant(1, 'tool_use'), assistant(2, 'end_turn', {
+    metadata: { isSidechain: true }, message: { stop_reason: 'end_turn', content: marker },
+  })]);
+  expectState(f.turnState('nested', cwd), 2, false);
+  f.write('text-block', [assistant(1, 'tool_use'), {
+    ...interruption(2), message: { content: [null, 1, {}, { type: 'text', text: marker }] },
+  }]);
+  expectState(f.turnState('text-block', cwd), 2, false, true);
+});
+
 test('max_tokens and refusal mark the turn interrupted', () => {
   const f = fixture();
   for (const reason of ['max_tokens', 'refusal']) {
@@ -223,16 +290,38 @@ test('simultaneous sessions remain isolated under interleaved updates and reset'
 });
 
 test('the same session id in different projects cannot share a cache entry', () => {
-  const f = fixture();
-  // Equal-size records and identical mtimes deliberately collide under a
-  // session-id-only cache, even though these are distinct transcript files.
+  const f = fixture({ fileIds: false });
+  // With unavailable file IDs, equal-size records and identical timestamps
+  // collide under a session-id-only cache. The paths must still isolate them.
   const other = '/offline/other-project';
-  f.write('shared-id', [assistant(1, 'tool_use')], cwd, epoch);
-  f.write('shared-id', [assistant(2, 'end_turn')], other, epoch);
+  f.write('shared-id', [assistant(1, 'tool_use')], cwd, epoch, epoch);
+  f.write('shared-id', [assistant(2, 'end_turn')], other, epoch, epoch);
   expectState(f.turnState('shared-id', cwd), 1, true);
   expectState(f.turnState('shared-id', other), 2, false);
   expectState(f.turnState('shared-id', cwd), 1, true);
+  assert.equal(f.reads.length, 2);
+  f.write('shared-id', '', other);
+  assert.equal(f.turnState('shared-id', other), null);
+  expectState(f.turnState('shared-id', cwd), 1, true);
 });
+
+for (const [name, pathModule, home, project, expected] of [
+  ['Windows drive', path.win32, 'C:\\Offline Home', 'C:\\work\\demo.app',
+    'C:\\Offline Home\\.claude\\projects\\C--work-demo-app\\shared-id.jsonl'],
+  ['Windows UNC', path.win32, '\\\\server\\homes\\offline', '\\\\server\\share\\demo app',
+    '\\\\server\\homes\\offline\\.claude\\projects\\--server-share-demo-app\\shared-id.jsonl'],
+  ['POSIX', path.posix, '/offline home', '/work/caf\u00e9/demo.app',
+    '/offline home/.claude/projects/-work-caf--demo-app/shared-id.jsonl'],
+]) {
+  test(name + ' transcript paths match the documented directory encoding', () => {
+    const f = fixture({ pathModule, home });
+    // Literal expectations avoid having the fixture validate its own path derivation.
+    assert.equal(f.transcriptPath('shared-id', project), expected);
+    f.write('shared-id', [assistant(1, 'end_turn')], project);
+    expectState(f.turnState('shared-id', project), 1, false);
+    assert.equal(f.reads[0].file, expected);
+  });
+}
 
 test('truncation and replacement reset ordering for a reused transcript', () => {
   const f = fixture();
