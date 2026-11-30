@@ -17,7 +17,7 @@ const PROJECTS = path.join(os.homedir(), '.claude', 'projects');
 const DONE = new Set(['end_turn', 'stop_sequence', 'max_tokens', 'refusal']);
 const TAIL = 64 * 1024;
 
-const cache = new Map();   // transcript path -> { size, mtime, ctime, dev, ino, state }
+const cache = new Map();   // transcript path -> { text, mtime, state }
 
 // Claude Code names a project directory after the working directory with every
 // character that is not a letter or digit replaced by a dash.
@@ -45,7 +45,8 @@ function scan(text) {
     // Parse fields rather than matching JSON formatting. A subagent's
     // transcript is interleaved here; it is not the session's turn.
     if (o.isSidechain === true) continue;
-    const isAssistant = o.type === 'assistant' && o.message && typeof o.message === 'object';
+    const isAssistant = o.type === 'assistant' && o.message &&
+      typeof o.message === 'object' && !Array.isArray(o.message);
     const content = o.message && o.message.content;
     const marker = '[Request interrupted by user]';
     // An interrupted turn ends without an assistant record. Quoted markers
@@ -53,49 +54,48 @@ function scan(text) {
     const interrupted = o.type === 'user' && (content === marker ||
       (Array.isArray(content) && content.some(part => part && part.type === 'text' && part.text === marker)));
     if (!isAssistant && !interrupted) continue;
-    const finishedAt = Date.parse(o.timestamp);
-    // An undated latest event cannot be ordered against an older completion.
-    // Report unknown; undated records before a dated event can be ignored.
-    if (!Number.isFinite(finishedAt)) {
-      if (!state) return null;
-      continue;
-    }
-    // Late or duplicate records must not replace a newer turn. Scanning back
-    // to front keeps append order as the tiebreaker for equal timestamps.
-    if (state && state.finishedAt >= finishedAt) continue;
-    if (!isAssistant) {
-      state = { finishedAt, inFlight: false, interrupted: true };
-      continue;
-    }
-    const reason = o.message.stop_reason;
+    const timestamp = Date.parse(o.timestamp);
+    const dated = Number.isFinite(timestamp);
+    // Compare timestamps only within the newest uninterrupted run of dated
+    // turn events. An undated turn is an append-order boundary: older records
+    // cannot outrank events after it, and an undated latest turn keeps the
+    // original usable state with finishedAt=0 rather than becoming unknown.
+    if (!dated && state) break;
+    // Reverse iteration selects the maximum dated timestamp, with the last
+    // appended event winning ties. Lower timestamps cannot replace that choice.
+    if (dated && state && state.finishedAt >= timestamp) continue;
+    const reason = isAssistant ? o.message.stop_reason : null;
     state = {
-      finishedAt,
-      inFlight: !DONE.has(reason),                   // null or tool_use: still going
+      finishedAt: dated ? timestamp : 0,
+      inFlight: isAssistant && !DONE.has(reason),    // null or tool_use: still going
       // ran out of room or refused: the turn ended, but not well
-      interrupted: reason === 'max_tokens' || reason === 'refusal',
+      interrupted: interrupted || reason === 'max_tokens' || reason === 'refusal',
     };
+    if (!dated) break;
   }
   return state;
 }
 
-// { finishedAt, inFlight } or null when it cannot be told. Costs one stat while
-// nothing changes, and one 64KB read when it does.
+// { finishedAt, inFlight } or null when it cannot be told. Each poll stats and
+// reads at most 64KB; unchanged tail content reuses the parsed state.
 function turnState(sessionId, cwd) {
   const file = transcriptPath(sessionId, cwd);
   if (!file) return null;
   let st;
   try { st = fs.statSync(file); } catch { cache.delete(file); return null; }
+  let text;
+  try { text = readTail(file, st.size); } catch { cache.delete(file); return null; }
   const hit = cache.get(file);
-  // A replaced path or same-size rewrite can preserve mtime. Identity and
-  // change time prevent it from inheriting the previous file's cached state.
-  if (hit && hit.size === st.size && hit.mtime === st.mtimeMs &&
-      hit.ctime === st.ctimeMs && hit.dev === st.dev && hit.ino === st.ino) return hit.state;
+  // Metadata alone cannot prove the bytes are unchanged on every filesystem.
+  // Compare the bounded tail itself; dev/ino/ctime are not required. mtime is
+  // retained only to refresh the writtenAt value exposed to the caller.
+  if (hit && hit.text === text && hit.mtime === st.mtimeMs) return hit.state;
   let state = null;
-  try { state = scan(readTail(file, st.size)); } catch { cache.delete(file); return null; }
+  try { state = scan(text); } catch { cache.delete(file); return null; }
   // when the file last grew: a session that has written since it asked for
   // something has moved on from asking
   if (state) state.writtenAt = st.mtimeMs;
-  cache.set(file, { size: st.size, mtime: st.mtimeMs, ctime: st.ctimeMs, dev: st.dev, ino: st.ino, state });
+  cache.set(file, { text, mtime: st.mtimeMs, state });
   return state;
 }
 

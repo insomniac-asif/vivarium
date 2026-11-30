@@ -24,7 +24,7 @@ function interruption(seconds) {
 
 // Execute the real module with only an in-memory transcript filesystem. Never
 // consult the user's home, transcripts, hooks, Electron, or a live service.
-function fixture({ pathModule = path, home = '/offline-home', fileIds = true } = {}) {
+function fixture({ pathModule = path, home = '/offline-home', fileIds = true, statOverrides = {} } = {}) {
   const files = new Map();
   const reads = [];
   let clock = epoch;
@@ -37,7 +37,7 @@ function fixture({ pathModule = path, home = '/offline-home', fileIds = true } =
   const fs = {
     statSync(file) {
       const { bytes, mtimeMs, ctimeMs, ino } = fileAt(file);
-      return { size: bytes.length, mtimeMs, ctimeMs, ino: fileIds ? ino : 0, dev: fileIds ? 1 : 0 };
+      return { size: bytes.length, mtimeMs, ctimeMs, ino: fileIds ? ino : 0, dev: fileIds ? 1 : 0, ...statOverrides };
     },
     openSync(file) { fileAt(file); return file; },
     readSync(file, buffer, offset, length, position) {
@@ -78,11 +78,13 @@ function fixture({ pathModule = path, home = '/offline-home', fileIds = true } =
 function expectState(actual, seconds, inFlight, interrupted = false) {
   assert.ok(actual);
   assert.deepEqual({ ...actual, writtenAt: undefined }, {
-    finishedAt: epoch + seconds * 1000, inFlight, interrupted, writtenAt: undefined,
+    // null seconds denotes the original finishedAt=0 fallback for undated turns.
+    finishedAt: seconds === null ? 0 : epoch + seconds * 1000,
+    inFlight, interrupted, writtenAt: undefined,
   });
 }
 
-test('normal turn progression and unchanged polls use the transcript cache', () => {
+test('normal turn progression and unchanged polls reuse parsed state after reading the tail', () => {
   const f = fixture();
   const records = [assistant(1, 'tool_use')];
   const writtenAt = f.write('normal', records);
@@ -90,7 +92,7 @@ test('normal turn progression and unchanged polls use the transcript cache', () 
   expectState(working, 1, true);
   assert.equal(working.writtenAt, writtenAt);
   assert.equal(f.turnState('normal', cwd), working);
-  assert.equal(f.reads.length, 1);
+  assert.equal(f.reads.length, 2);
   for (const [seconds, reason, inFlight] of [[2, 'end_turn', false], [3, null, true], [4, 'stop_sequence', false]]) {
     records.push(assistant(seconds, reason));
     f.write('normal', records);
@@ -148,29 +150,95 @@ test('equal timestamps preserve append order within a turn', () => {
   expectState(f.turnState('equal', cwd), 1, true);
 });
 
-test('an undated latest turn is unknown instead of reviving an older completion', () => {
+test('undated latest turns preserve append-order state with a zero timestamp', () => {
   const f = fixture();
-  for (const timestamp of [undefined, 'invalid-date']) {
-    for (const record of [assistant(2, 'tool_use'), interruption(2)]) {
+  for (const timestamp of [undefined, 'invalid-date', null, '']) {
+    for (const [record, inFlight, interrupted] of [
+      [assistant(2, 'tool_use'), true, false],
+      [assistant(2, null), true, false],
+      [assistant(2, 'end_turn'), false, false],
+      [assistant(2, 'stop_sequence'), false, false],
+      [assistant(2, 'max_tokens'), false, true],
+      [assistant(2, 'refusal'), false, true],
+      [interruption(2), false, true],
+    ]) {
       const undated = { ...record, timestamp };
       f.write('undated', [undated, assistant(3, 'end_turn')]);
       expectState(f.turnState('undated', cwd), 3, false);
       f.write('undated', [assistant(3, 'end_turn'), undated]);
-      assert.equal(f.turnState('undated', cwd), null);
+      const state = f.turnState('undated', cwd);
+      expectState(state, null, inFlight, interrupted);
       const reads = f.reads.length;
-      assert.equal(f.turnState('undated', cwd), null);
-      assert.equal(f.reads.length, reads);
-      // A later dated turn invalidates cached unknown without reviving the old turn.
+      assert.equal(f.turnState('undated', cwd), state);
+      assert.equal(f.reads.length, reads + 1);
+      // A later dated turn moves past the undated event in append order.
       f.write('undated', [assistant(3, 'end_turn'), undated, assistant(4, 'tool_use')]);
       expectState(f.turnState('undated', cwd), 4, true);
       f.write('undated', [undated]);
-      assert.equal(f.turnState('undated', cwd), null);
+      expectState(f.turnState('undated', cwd), null, inFlight, interrupted);
       f.write('undated', '');
       assert.equal(f.turnState('undated', cwd), null);
       f.write('undated', [assistant(1, 'end_turn')]);
       expectState(f.turnState('undated', cwd), 1, false);
     }
   }
+});
+
+test('undated turn boundaries prevent timestamp comparisons across unrelated dated runs', () => {
+  const f = fixture();
+  // These are synthetic transcript shapes, not copied user transcripts. UUIDs,
+  // parent links, message content and bookkeeping must not change the policy:
+  // append order at an undated turn; timestamp order only in the dated suffix.
+  const undated = {
+    type: 'assistant', uuid: 'offline-boundary', parentUuid: 'offline-parent',
+    message: { role: 'assistant', content: [{ type: 'text', text: 'offline' }], stop_reason: null },
+  };
+  for (const [records, seconds, inFlight, interrupted = false] of [
+    [[assistant(90, 'end_turn'), undated, assistant(4, 'tool_use'), interruption(3)], 4, true],
+    [[interruption(90), undated, assistant(4, 'end_turn'), assistant(3, 'tool_use')], 4, false],
+    [[assistant(90, 'tool_use'), undated, interruption(4), assistant(3, 'end_turn')], 4, false, true],
+    [[assistant(4, 'tool_use'), undated, assistant(3, 'end_turn')], 3, false],
+    [[interruption(90), { ...undated, isSidechain: true }, assistant(2, 'tool_use')], 90, false, true],
+    [[assistant(90, 'tool_use'), { type: 'progress' }, interruption(2)], 90, true],
+  ]) {
+    f.write('mixed', records);
+    expectState(f.turnState('mixed', cwd), seconds, inFlight, interrupted);
+  }
+  for (const record of [undated, { ...interruption(1), timestamp: 'invalid-date' }]) {
+    f.write('mixed', [assistant(90, 'end_turn'), record, assistant(2, 'tool_use'), interruption(1)]);
+    expectState(f.turnState('mixed', cwd), 2, true);
+  }
+});
+
+test('every permutation of a dated suffix keeps its newest event despite duplicates and undated noise', () => {
+  const f = fixture();
+  const events = [assistant(1, 'tool_use'), interruption(2), assistant(3, 'end_turn'), assistant(4, 'tool_use')];
+  function* permutations(records) {
+    if (!records.length) { yield []; return; }
+    for (let i = 0; i < records.length; i++) {
+      for (const rest of permutations(records.filter((_, index) => index !== i))) {
+        yield [records[i], ...rest];
+      }
+    }
+  }
+  let cases = 0;
+  for (const order of permutations(events)) {
+    for (const boundary of [
+      { ...assistant(0, 'end_turn'), timestamp: undefined },
+      { ...interruption(0), timestamp: 'invalid-date' },
+    ]) {
+      const noise = [
+        { type: 'progress', data: { text: '[Request interrupted by user]' } },
+        { type: 'user', message: { content: [{ type: 'tool_result', content: '[Request interrupted by user]' }] } },
+        { ...assistant(99, 'end_turn'), timestamp: undefined, isSidechain: true },
+      ];
+      f.write('permuted', [assistant(99, 'end_turn'), boundary,
+        ...order.flatMap(event => [event, ...noise]), events[0], events[0]]);
+      expectState(f.turnState('permuted', cwd), 4, true);
+      cases++;
+    }
+  }
+  assert.equal(cases, 48);
 });
 
 test('undated non-turn records cannot hide an earlier dated completion', () => {
@@ -191,7 +259,7 @@ test('undated non-turn records cannot hide an earlier dated completion', () => {
       expectState(completed, 2, false);
       const reads = f.reads.length;
       assert.equal(f.turnState('non-turn', cwd), completed);
-      assert.equal(f.reads.length, reads);
+      assert.equal(f.reads.length, reads + 1);
     }
   }
 });
@@ -241,6 +309,7 @@ test('malformed message shapes and nested field names do not identify turn event
     { type: 'assistant', message: null },
     { type: 'assistant', message: 1 },
     { type: 'assistant', message: marker },
+    { type: 'assistant', message: [] },
     { type: 'user', message: null },
     { type: 'system', message: { content: marker } },
     { type: 'progress', data: { type: 'assistant' }, message: { content: marker } },
@@ -299,7 +368,7 @@ test('the same session id in different projects cannot share a cache entry', () 
   expectState(f.turnState('shared-id', cwd), 1, true);
   expectState(f.turnState('shared-id', other), 2, false);
   expectState(f.turnState('shared-id', cwd), 1, true);
-  assert.equal(f.reads.length, 2);
+  assert.equal(f.reads.length, 3);
   f.write('shared-id', '', other);
   assert.equal(f.turnState('shared-id', other), null);
   expectState(f.turnState('shared-id', cwd), 1, true);
@@ -350,8 +419,8 @@ test('unobserved path recreation invalidates cached state even with reused times
   const f = fixture();
   f.write('replaced', [assistant(9, 'end_turn')], cwd, epoch, epoch);
   expectState(f.turnState('replaced', cwd), 9, false);
-  // No poll observes the missing path. All timestamps can collide at filesystem
-  // resolution; the new file identity still distinguishes the replacement.
+  // No poll observes the missing path. All metadata can collide at filesystem
+  // resolution; changed tail content must still distinguish the replacement.
   f.remove('replaced');
   f.write('replaced', [assistant(1, 'tool_use')], cwd, epoch, epoch);
   expectState(f.turnState('replaced', cwd), 1, true);
@@ -370,6 +439,40 @@ test('same-size rewrites with preserved mtime invalidate cached state and cached
   f.write('rewrite', valid, cwd, epoch);
   expectState(f.turnState('rewrite', cwd), 2, false);
   assert.equal(f.reads.length, 4);
+});
+
+test('identical or unavailable file identity metadata cannot hide changed tail content', () => {
+  for (const statOverrides of [
+    { dev: 0, ino: 0, ctimeMs: epoch },
+    { dev: undefined, ino: undefined, ctimeMs: undefined },
+    { dev: 1, ino: 1, ctimeMs: epoch },
+  ]) {
+    const f = fixture({ statOverrides });
+    f.write('metadata', [assistant(9, 'end_turn')], cwd, epoch, epoch);
+    expectState(f.turnState('metadata', cwd), 9, false);
+    // Size and every metadata field are identical, even across replacement.
+    f.write('metadata', [assistant(1, 'tool_use')], cwd, epoch, epoch);
+    expectState(f.turnState('metadata', cwd), 1, true);
+    f.remove('metadata');
+    f.write('metadata', [assistant(2, 'end_turn')], cwd, epoch, epoch);
+    expectState(f.turnState('metadata', cwd), 2, false);
+    const valid = JSON.stringify(assistant(3, 'tool_use')) + '\n';
+    f.write('metadata', valid.replace('{', '!'), cwd, epoch, epoch);
+    assert.equal(f.turnState('metadata', cwd), null);
+    f.write('metadata', valid, cwd, epoch, epoch);
+    expectState(f.turnState('metadata', cwd), 3, true);
+    assert.equal(f.reads.length, 5);
+  }
+});
+
+test('an unreadable unchanged tail cannot return a previously cached turn', () => {
+  const f = fixture();
+  f.write('cached-read-error', [assistant(1, 'end_turn')]);
+  expectState(f.turnState('cached-read-error', cwd), 1, false);
+  f.failNextRead();
+  assert.equal(f.turnState('cached-read-error', cwd), null);
+  expectState(f.turnState('cached-read-error', cwd), 1, false);
+  assert.equal(f.reads.length, 3);
 });
 
 test('transient read failures return unknown and retry without a metadata change', () => {
