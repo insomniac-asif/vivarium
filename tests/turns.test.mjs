@@ -132,6 +132,95 @@ for (const [name, oldReason, newReason, inFlight] of [
   });
 }
 
+test('late events cannot regress an observed turn after it leaves the bounded tail', () => {
+  for (const [newReason, oldReason, inFlight, pollGap] of [
+    ['tool_use', 'end_turn', true, false],
+    ['end_turn', 'tool_use', false, false],
+    ['tool_use', 'end_turn', true, true],
+    ['end_turn', 'tool_use', false, true],
+  ]) {
+    const f = fixture();
+    let text = JSON.stringify(assistant(20, newReason)) + '\n';
+    f.write('long-session', text);
+    expectState(f.turnState('long-session', cwd), 20, inFlight);
+    text += JSON.stringify({ type: 'progress', padding: 'x'.repeat(70 * 1024) }) + '\n';
+    if (pollGap) {
+      f.write('long-session', text);
+      expectState(f.turnState('long-session', cwd), 20, inFlight);
+    }
+    text += JSON.stringify(assistant(10, oldReason)) + '\n';
+    const reads = f.reads.length;
+    const writtenAt = f.write('long-session', text);
+    const state = f.turnState('long-session', cwd);
+    expectState(state, 20, inFlight);
+    assert.equal(state.writtenAt, writtenAt);
+    assert.ok(f.reads.slice(reads).reduce((bytes, read) => bytes + read.length, 0) <= 128 * 1024);
+    // A metadata-only refresh must retain the out-of-tail high-water mark.
+    const refreshedAt = f.write('long-session', text);
+    const refreshed = f.turnState('long-session', cwd);
+    expectState(refreshed, 20, inFlight);
+    assert.equal(refreshed.writtenAt, refreshedAt);
+    assert.equal(state.writtenAt, writtenAt);
+    text += JSON.stringify(assistant(30, oldReason)) + '\n';
+    f.write('long-session', text);
+    expectState(f.turnState('long-session', cwd), 30, !inFlight);
+  }
+});
+
+test('retained turn high-water marks are isolated and reset on rewritten or truncated bytes', () => {
+  const f = fixture({ fileIds: false });
+  const padding = JSON.stringify({ type: 'progress', padding: 'x'.repeat(70 * 1024) }) + '\n';
+  const first = JSON.stringify(assistant(20, 'tool_use')) + '\n';
+  const second = JSON.stringify(assistant(10, 'end_turn')) + '\n';
+  f.write('retained-a', first);
+  f.write('retained-b', second, cwd, epoch, epoch);
+  expectState(f.turnState('retained-a', cwd), 20, true);
+  expectState(f.turnState('retained-b', cwd), 10, false);
+  const late = JSON.stringify(assistant(1, 'tool_use')) + '\n';
+  f.write('retained-a', first + padding + late);
+  expectState(f.turnState('retained-a', cwd), 20, true);
+  f.write('retained-b', second + padding + late, cwd, epoch, epoch);
+  expectState(f.turnState('retained-b', cwd), 10, false);
+  expectState(f.turnState('retained-a', cwd), 20, true);
+  // A growing rewrite with changed bytes at the old tail offset is not an append,
+  // even when file IDs are unavailable and mtime/ctime are reused.
+  f.write('retained-b', second + padding.replaceAll('x', 'y') + late + late, cwd, epoch, epoch);
+  expectState(f.turnState('retained-b', cwd), 1, true);
+  expectState(f.turnState('retained-a', cwd), 20, true);
+  f.write('retained-a', late);
+  expectState(f.turnState('retained-a', cwd), 1, true);
+});
+
+test('a new file identity resets retained ordering even when the previous bytes match', () => {
+  const f = fixture();
+  const first = JSON.stringify(assistant(20, 'tool_use')) + '\n';
+  const padding = JSON.stringify({ type: 'progress', padding: 'x'.repeat(70 * 1024) }) + '\n';
+  f.write('retained-replacement', first, cwd, epoch, epoch);
+  expectState(f.turnState('retained-replacement', cwd), 20, true);
+  f.write('retained-replacement', first + padding, cwd, epoch, epoch);
+  expectState(f.turnState('retained-replacement', cwd), 20, true);
+  f.remove('retained-replacement');
+  f.write('retained-replacement', first + padding + JSON.stringify(assistant(1, 'end_turn')) + '\n', cwd, epoch, epoch);
+  expectState(f.turnState('retained-replacement', cwd), 1, false);
+});
+
+test('an appended undated boundary resets a retained dated high-water mark', () => {
+  const f = fixture();
+  const padding = JSON.stringify({ type: 'progress', padding: 'x'.repeat(70 * 1024) }) + '\n';
+  let text = JSON.stringify(assistant(20, 'tool_use')) + '\n';
+  f.write('retained-boundary', text);
+  expectState(f.turnState('retained-boundary', cwd), 20, true);
+  text += padding + JSON.stringify({ ...interruption(1), timestamp: undefined }) + '\n';
+  f.write('retained-boundary', text);
+  expectState(f.turnState('retained-boundary', cwd), null, false, true);
+  text += JSON.stringify(assistant(2, 'end_turn')) + '\n';
+  f.write('retained-boundary', text);
+  expectState(f.turnState('retained-boundary', cwd), 2, false);
+  text += padding + JSON.stringify(assistant(1, 'tool_use')) + '\n';
+  f.write('retained-boundary', text);
+  expectState(f.turnState('retained-boundary', cwd), 2, false);
+});
+
 test('interruptions obey timestamp ordering in both directions', () => {
   const f = fixture();
   f.write('interrupted', [assistant(2, 'tool_use'), interruption(1)]);
