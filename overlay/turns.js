@@ -8,7 +8,8 @@
 // The transcript is written as the turn happens and is always there. The newest
 // assistant record on the main chain carries a stop_reason: a finished turn
 // says end_turn (or stop_sequence / max_tokens / refusal), while a turn still
-// running says tool_use or nothing at all. Only the tail is ever read.
+// running says tool_use or nothing at all. Warm polls only read the tail;
+// cold polls reconstruct ordering in bounded chunks.
 const fs = require('fs');
 const path = require('path');
 const os = require('os');
@@ -18,7 +19,8 @@ const DONE = new Set(['end_turn', 'stop_sequence', 'max_tokens', 'refusal']);
 const TAIL = 64 * 1024;
 const CACHE_LIMIT = 128;
 
-// Retain at most 8 MiB of tails. Evicted sessions resume with a cold tail scan.
+// Retain at most 8 MiB of tails. Evicted sessions reconstruct their high-water
+// mark from the transcript instead of retaining per-session data indefinitely.
 const cache = new Map();   // transcript path -> tail, file identity and turn high-water mark
 
 // Claude Code names a project directory after the working directory with every
@@ -77,8 +79,50 @@ function scan(text, previous = null) {
   return { state, dated: datedState };
 }
 
-// { finishedAt, inFlight } or null when it cannot be told. Each poll stats and
-// reads a 64KB tail, plus at most 64KB to verify growth against the prior tail.
+// Replay a cold transcript without retaining the file or an unbounded line.
+// As with the tail scan, records larger than 64 KiB are skipped. Carry bytes
+// across chunk boundaries so JSON and UTF-8 characters are not split.
+function scanCold(file, size, tail) {
+  if (size === tail.length) return scan(tail.toString('utf8'));
+  let turn = null;
+  let pending = Buffer.alloc(0);
+  let skipping = false;
+  const consume = chunk => {
+    let start = 0;
+    while (start < chunk.length) {
+      const newline = chunk.indexOf(10, start);
+      const end = newline < 0 ? chunk.length : newline;
+      const part = chunk.subarray(start, end);
+      if (!skipping) {
+        if (pending.length + part.length > TAIL) {
+          pending = Buffer.alloc(0);
+          skipping = true;
+        } else pending = Buffer.concat([pending, part]);
+      }
+      if (newline < 0) break;
+      if (!skipping) turn = scan(pending.toString('utf8'), turn);
+      pending = Buffer.alloc(0);
+      skipping = false;
+      start = newline + 1;
+    }
+  };
+  const prefix = size - tail.length;
+  const buf = Buffer.alloc(Math.min(prefix, TAIL));
+  const fd = fs.openSync(file, 'r');
+  try {
+    for (let position = 0; position < prefix;) {
+      const len = Math.min(buf.length, prefix - position);
+      if (fs.readSync(fd, buf, 0, len, position) !== len) throw new Error('short transcript read');
+      consume(buf.subarray(0, len));
+      position += len;
+    }
+  } finally { fs.closeSync(fd); }
+  consume(tail);
+  return scan(skipping ? '' : pending.toString('utf8'), turn);
+}
+
+// { finishedAt, inFlight } or null when it cannot be told. Warm polls read a
+// 64 KiB tail, plus at most 64 KiB to verify growth. Cold polls replay the file.
 function turnState(sessionId, cwd) {
   const file = transcriptPath(sessionId, cwd);
   if (!file) return null;
@@ -99,7 +143,8 @@ function turnState(sessionId, cwd) {
     // Growth alone can also be a rewrite. Compare the previous tail at its
     // original byte offset, even when the new tail no longer overlaps it.
     const appended = sameFile && st.size > hit.size && readTail(file, hit.size).equals(hit.tail);
-    turn = unchanged ? hit.turn : scan(tail.toString('utf8'), appended ? hit.turn : null);
+    turn = unchanged ? hit.turn : !hit ? scanCold(file, st.size, tail)
+      : scan(tail.toString('utf8'), appended ? hit.turn : null);
   } catch { cache.delete(file); return null; }
   // when the file last grew: a session that has written since it asked for
   // something has moved on from asking

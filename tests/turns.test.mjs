@@ -29,7 +29,7 @@ function fixture({ pathModule = path, home = '/offline-home', fileIds = true, st
   const reads = [];
   let clock = epoch;
   let inode = 0;
-  let failRead = false;
+  let failRead = null;
   const fileAt = file => {
     if (!files.has(file)) throw new Error('missing offline transcript');
     return files.get(file);
@@ -42,7 +42,10 @@ function fixture({ pathModule = path, home = '/offline-home', fileIds = true, st
     openSync(file) { fileAt(file); return file; },
     readSync(file, buffer, offset, length, position) {
       reads.push({ file, length, position });
-      if (failRead) { failRead = false; throw new Error('offline read failure'); }
+      if (failRead !== null && failRead-- === 0) {
+        failRead = null;
+        throw new Error('offline read failure');
+      }
       return fileAt(file).bytes.copy(buffer, offset, position, position + length);
     },
     closeSync() {},
@@ -71,7 +74,7 @@ function fixture({ pathModule = path, home = '/offline-home', fileIds = true, st
       return mtimeMs;
     },
     remove(sessionId, project = cwd) { files.delete(transcriptPath(sessionId, project)); },
-    failNextRead() { failRead = true; },
+    failNextRead(after = 0) { failRead = after; },
   };
 }
 
@@ -155,6 +158,95 @@ test('unchanged active polls retain ordering while evicted sessions are read col
   f.write('inactive', [assistant(2, 'tool_use')]);
   expectState(f.turnState('inactive', cwd), 2, true);
   assert.equal(f.turnState('active', cwd), active);
+});
+
+for (const [reason, lateReason, inFlight] of [
+  ['tool_use', 'end_turn', true],
+  ['end_turn', 'tool_use', false],
+]) {
+  for (const appended of [false, true]) {
+    test(`evicted ${reason} ordering survives ${appended ? 'appended' : 'unchanged'} transcript resumption`, () => {
+      let cache;
+      class ObservedMap extends Map {
+        constructor() { super(); cache = this; }
+      }
+      const f = fixture({ mapClass: ObservedMap });
+      let text = JSON.stringify(assistant(20, reason)) + '\n';
+      f.write('victim', text);
+      expectState(f.turnState('victim', cwd), 20, inFlight);
+      text += JSON.stringify({ type: 'progress', padding: 'x'.repeat(70 * 1024) }) + '\n'
+        + JSON.stringify(assistant(10, lateReason)) + '\n';
+      f.write('victim', text);
+      expectState(f.turnState('victim', cwd), 20, inFlight);
+      for (let i = 0; i < 128; i++) {
+        const session = 'eviction-' + i;
+        f.write(session, [assistant(1, 'end_turn')]);
+        expectState(f.turnState(session, cwd), 1, false);
+      }
+      assert.equal(cache.has(f.transcriptPath('victim', cwd)), false);
+      if (appended) {
+        text += JSON.stringify(assistant(11, lateReason)) + '\n';
+        f.write('victim', text);
+      }
+      const reads = f.reads.length;
+      expectState(f.turnState('victim', cwd), 20, inFlight);
+      assert.ok(f.reads.slice(reads).every(read => read.length <= 64 * 1024));
+      assert.equal(cache.size, 128);
+      f.write('victim', text + JSON.stringify(assistant(30, lateReason)) + '\n');
+      expectState(f.turnState('victim', cwd), 30, !inFlight);
+    });
+  }
+}
+
+test('cold replay carries JSON and UTF-8 bytes across chunks and skips oversized lines', () => {
+  const f = fixture();
+  const empty = JSON.stringify({ type: 'progress', padding: '' }) + '\n';
+  const prefix = JSON.stringify({ type: 'progress',
+    padding: 'x'.repeat(64 * 1024 - 1 - Buffer.byteLength(empty)) }) + '\n';
+  assert.equal(Buffer.byteLength(prefix), 64 * 1024 - 1);
+  // The UTF-8 BOM straddles the first read boundary. Decoding chunks separately
+  // would corrupt it, preventing trim() from recognizing the assistant JSON.
+  const text = prefix + '\ufeff' + JSON.stringify(assistant(20, 'tool_use')) + '\r\n'
+    + JSON.stringify({ type: 'progress', padding: 'x'.repeat(140 * 1024) }) + '\n'
+    + JSON.stringify(assistant(10, 'end_turn'));
+  f.write('chunked', text);
+  const state = f.turnState('chunked', cwd);
+  expectState(state, 20, true);
+  assert.ok(f.reads.length >= 4);
+  assert.ok(f.reads.every(read => read.length <= 64 * 1024));
+  assert.equal(f.reads.reduce((bytes, read) => bytes + read.length, 0), Buffer.byteLength(text));
+  assert.equal(f.turnState('chunked', cwd), state);
+});
+
+test('cold replay honors undated boundaries and equal timestamps across chunks', () => {
+  const f = fixture();
+  const padding = JSON.stringify({ type: 'progress', padding: 'x'.repeat(70 * 1024) }) + '\n';
+  const text = JSON.stringify(assistant(90, 'tool_use')) + '\n' + padding
+    + JSON.stringify({ ...interruption(1), timestamp: undefined }) + '\n'
+    + JSON.stringify(assistant(4, 'tool_use')) + '\n' + padding
+    + JSON.stringify(assistant(4, 'end_turn')) + '\n'
+    + JSON.stringify(assistant(3, 'tool_use')) + '\n';
+  f.write('cold-boundary', text);
+  expectState(f.turnState('cold-boundary', cwd), 4, false);
+  f.write('cold-boundary', text + JSON.stringify(assistant(4, 'tool_use')) + '\n');
+  expectState(f.turnState('cold-boundary', cwd), 4, true);
+});
+
+test('a failed cold history read returns unknown and retries without retaining a partial turn', () => {
+  let cache;
+  class ObservedMap extends Map {
+    constructor() { super(); cache = this; }
+  }
+  const f = fixture({ mapClass: ObservedMap });
+  const text = JSON.stringify(assistant(20, 'tool_use')) + '\n'
+    + JSON.stringify({ type: 'progress', padding: 'x'.repeat(140 * 1024) }) + '\n'
+    + JSON.stringify(assistant(10, 'end_turn')) + '\n';
+  f.write('cold-failure', text);
+  f.failNextRead(2); // tail and first history chunk succeed; second chunk fails
+  assert.equal(f.turnState('cold-failure', cwd), null);
+  assert.equal(cache.size, 0);
+  expectState(f.turnState('cold-failure', cwd), 20, true);
+  assert.equal(cache.size, 1);
 });
 
 test('duplicate working and finished records leave turn state unchanged', () => {
@@ -643,15 +735,17 @@ test('a partial last line is ignored until complete, including interruption reco
   }
 });
 
-test('tail reads stay bounded and skip a partial first record', () => {
+test('cold transcript scans use bounded reads and skip oversized records', () => {
   const f = fixture();
   const text = JSON.stringify(assistant(99, 'tool_use', { padding: 'x'.repeat(70 * 1024) }))
     + '\n' + JSON.stringify(assistant(1, 'end_turn')) + '\n';
   f.write('tail', text);
   expectState(f.turnState('tail', cwd), 1, false);
-  assert.equal(f.reads.length, 1);
+  assert.equal(f.reads.length, 2);
   assert.equal(f.reads[0].length, 64 * 1024);
   assert.equal(f.reads[0].position, Buffer.byteLength(text) - 64 * 1024);
+  assert.ok(f.reads.every(read => read.length <= 64 * 1024));
+  assert.equal(f.reads.reduce((bytes, read) => bytes + read.length, 0), Buffer.byteLength(text));
 });
 
 test('missing identity, missing files and non-turn records return unknown', () => {
