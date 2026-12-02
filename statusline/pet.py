@@ -77,7 +77,16 @@ def context_pct(data):
     total = find_number(data, ["context_window", "context_window_size"])
     if used is not None:
         window = total if total and total > 1000 else CONTEXT_WINDOW
-        return int(max(0, min(99, 100 * used / window)))
+        if used <= 0:
+            return 0
+        if used >= window:
+            return 99
+        if isinstance(window, int):
+            # Keep arbitrary-size integers out of float conversions.
+            numerator, denominator = used.as_integer_ratio()
+            return min(99, int(100 * numerator / (denominator * window)))
+        # Scale the window instead of overflowing a large finite token count.
+        return min(99, int(used / (window / 100)))
     tp = data.get("transcript_path")
     if tp:
         try:

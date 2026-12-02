@@ -1,3 +1,5 @@
+import json
+
 import pytest
 
 from statusline import pet
@@ -29,6 +31,36 @@ def no_real_transcript_reads(monkeypatch):
 )
 def test_token_percentage_is_bounded(used, expected):
     pct = pet.context_pct({"used_tokens": used, "context_window": 200000})
+    assert 0 <= pct <= 99
+    assert pct == expected
+
+
+@pytest.mark.parametrize(
+    ("used", "window", "expected"),
+    [
+        pytest.param(-(10**400), 200000, 0, id="huge-negative-integer"),
+        pytest.param(-(10**400), 200000.0, 0, id="huge-negative-float-window"),
+        pytest.param(10**400, 200000, 99, id="huge-overfull-integer"),
+        pytest.param(10**400, 200000.0, 99, id="huge-overfull-float-window"),
+        pytest.param(10**400, 10**400, 99, id="huge-full-window"),
+        pytest.param(10**399, 10**400, 10, id="huge-integer-ratio"),
+        pytest.param(5 * 10**399, 10**400, 50, id="huge-integer-half"),
+        pytest.param(1e307, 1e308, 10, id="large-finite-float-ratio"),
+        pytest.param(5e307, 1e308, 50, id="large-finite-float-half"),
+        pytest.param(1e308, 10**309, 10, id="float-huge-integer-window"),
+        pytest.param(5e307, 10**309, 5, id="float-huge-integer-five-percent"),
+        pytest.param(10**307, 1e308, 10, id="integer-large-float-window"),
+        pytest.param(1e308, 10**400, 0, id="float-tiny-fraction"),
+        pytest.param(0, 10**400, 0, id="zero-huge-window"),
+        pytest.param(-2000, 10**400, 0, id="negative-huge-window"),
+        pytest.param(58000.0, 200000, 29, id="float-integer-boundary"),
+        pytest.param(58000, 200000.0, 29, id="integer-float-boundary"),
+        pytest.param(58000.0, 200000.0, 29, id="float-float-boundary"),
+    ],
+)
+def test_finite_json_token_percentages(used, window, expected):
+    data = json.loads(json.dumps({"used_tokens": used, "context_window": window}))
+    pct = pet.context_pct(data)
     assert 0 <= pct <= 99
     assert pct == expected
 
