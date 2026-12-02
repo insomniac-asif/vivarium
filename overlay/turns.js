@@ -8,8 +8,8 @@
 // The transcript is written as the turn happens and is always there. The newest
 // assistant record on the main chain carries a stop_reason: a finished turn
 // says end_turn (or stop_sequence / max_tokens / refusal), while a turn still
-// running says tool_use or nothing at all. Warm polls only read the tail;
-// cold polls reconstruct ordering in bounded chunks.
+// running says tool_use or nothing at all. Unchanged polls only read the tail;
+// changed transcripts reconstruct ordering in bounded chunks.
 const fs = require('fs');
 const path = require('path');
 const os = require('os');
@@ -79,12 +79,12 @@ function scan(text, previous = null) {
   return { state, dated: datedState };
 }
 
-// Replay a cold transcript without retaining the file or an unbounded line.
-// As with the tail scan, records larger than 64 KiB are skipped. Carry bytes
-// across chunk boundaries so JSON and UTF-8 characters are not split.
-function scanCold(file, size, tail) {
-  if (size === tail.length) return scan(tail.toString('utf8'));
-  let turn = null;
+// Replay from a known record boundary without retaining the file or an
+// unbounded line. Records larger than 64 KiB are skipped. Carry bytes across
+// chunk boundaries so JSON and UTF-8 characters are not split.
+function scanFrom(file, size, tail, start = 0, previous = null) {
+  if (start === 0 && size === tail.length) return scan(tail.toString('utf8'), previous);
+  let turn = previous;
   let pending = Buffer.alloc(0);
   let skipping = false;
   const consume = chunk => {
@@ -107,22 +107,25 @@ function scanCold(file, size, tail) {
     }
   };
   const prefix = size - tail.length;
-  const buf = Buffer.alloc(Math.min(prefix, TAIL));
-  const fd = fs.openSync(file, 'r');
-  try {
-    for (let position = 0; position < prefix;) {
-      const len = Math.min(buf.length, prefix - position);
-      if (fs.readSync(fd, buf, 0, len, position) !== len) throw new Error('short transcript read');
-      consume(buf.subarray(0, len));
-      position += len;
-    }
-  } finally { fs.closeSync(fd); }
-  consume(tail);
+  if (start < prefix) {
+    const buf = Buffer.alloc(Math.min(prefix - start, TAIL));
+    const fd = fs.openSync(file, 'r');
+    try {
+      for (let position = start; position < prefix;) {
+        const len = Math.min(buf.length, prefix - position);
+        if (fs.readSync(fd, buf, 0, len, position) !== len) throw new Error('short transcript read');
+        consume(buf.subarray(0, len));
+        position += len;
+      }
+    } finally { fs.closeSync(fd); }
+  }
+  consume(tail.subarray(Math.max(0, start - prefix)));
   return scan(skipping ? '' : pending.toString('utf8'), turn);
 }
 
-// { finishedAt, inFlight } or null when it cannot be told. Warm polls read a
-// 64 KiB tail, plus at most 64 KiB to verify growth. Cold polls replay the file.
+// { finishedAt, inFlight } or null when it cannot be told. Verified growth
+// replays appended records; cold or rewritten files replay from the beginning.
+// Each read is at most 64 KiB, including the tail and append verification.
 function turnState(sessionId, cwd) {
   const file = transcriptPath(sessionId, cwd);
   if (!file) return null;
@@ -143,8 +146,12 @@ function turnState(sessionId, cwd) {
     // Growth alone can also be a rewrite. Compare the previous tail at its
     // original byte offset, even when the new tail no longer overlaps it.
     const appended = sameFile && st.size > hit.size && readTail(file, hit.size).equals(hit.tail);
-    turn = unchanged ? hit.turn : !hit ? scanCold(file, st.size, tail)
-      : scan(tail.toString('utf8'), appended ? hit.turn : null);
+    // Replay every appended byte, not just those still visible in the tail.
+    // An unfinished last line may change or become oversized; replay it cold
+    // so a previously parsed final record cannot leave a stale high-water mark.
+    turn = unchanged ? hit.turn : appended && hit.tail[hit.tail.length - 1] === 10
+      ? scanFrom(file, st.size, tail, hit.size, hit.turn)
+      : scanFrom(file, st.size, tail);
   } catch { cache.delete(file); return null; }
   // when the file last grew: a session that has written since it asked for
   // something has moved on from asking

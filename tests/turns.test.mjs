@@ -232,6 +232,82 @@ test('cold replay honors undated boundaries and equal timestamps across chunks',
   expectState(f.turnState('cold-boundary', cwd), 4, true);
 });
 
+for (const [reason, previousReason, inFlight] of [
+  ['tool_use', 'end_turn', true],
+  ['end_turn', 'tool_use', false],
+]) {
+  test(`a large verified append replays an out-of-tail ${reason} turn`, () => {
+    const f = fixture();
+    let text = JSON.stringify(assistant(1, previousReason)) + '\n';
+    f.write('append-gap', text);
+    expectState(f.turnState('append-gap', cwd), 1, !inFlight);
+    text += JSON.stringify(assistant(2, reason)) + '\n'
+      + JSON.stringify({ type: 'progress', padding: 'x'.repeat(70 * 1024) }) + '\n';
+    const reads = f.reads.length;
+    const writtenAt = f.write('append-gap', text);
+    const warm = f.turnState('append-gap', cwd);
+    const cold = fixture();
+    cold.write('append-gap', text, cwd, writtenAt);
+    expectState(cold.turnState('append-gap', cwd), 2, inFlight);
+    expectState(warm, 2, inFlight);
+    assert.deepEqual({ ...warm }, { ...cold.turnState('append-gap', cwd) });
+    assert.ok(f.reads.slice(reads).every(read => read.length <= 64 * 1024));
+    assert.equal(f.turnState('append-gap', cwd), warm);
+  });
+
+  test(`replacement replays an out-of-tail ${reason} turn with reused timestamps`, () => {
+    const f = fixture();
+    f.write('replacement-gap', [assistant(99, previousReason)], cwd, epoch, epoch);
+    expectState(f.turnState('replacement-gap', cwd), 99, !inFlight);
+    f.remove('replacement-gap');
+    const text = JSON.stringify(assistant(1, reason)) + '\n'
+      + JSON.stringify({ type: 'progress', padding: 'x'.repeat(70 * 1024) }) + '\n';
+    f.write('replacement-gap', text, cwd, epoch, epoch);
+    const reads = f.reads.length;
+    const warm = f.turnState('replacement-gap', cwd);
+    const cold = fixture();
+    cold.write('replacement-gap', text, cwd, epoch, epoch);
+    expectState(cold.turnState('replacement-gap', cwd), 1, inFlight);
+    expectState(warm, 1, inFlight);
+    assert.deepEqual({ ...warm }, { ...cold.turnState('replacement-gap', cwd) });
+    assert.ok(f.reads.slice(reads).every(read => read.length <= 64 * 1024));
+  });
+}
+
+test('a small append completes a turn that begins before the final tail', () => {
+  const f = fixture();
+  const first = JSON.stringify(assistant(1, 'end_turn')) + '\n';
+  const line = JSON.stringify(assistant(2, 'tool_use', { padding: 'x'.repeat(60 * 1024) }));
+  const partial = first + line.slice(0, -1);
+  f.write('partial-gap', partial);
+  expectState(f.turnState('partial-gap', cwd), 1, false);
+  const text = first + line + '\n'
+    + JSON.stringify({ type: 'progress', padding: 'x'.repeat(10 * 1024) }) + '\n';
+  assert.ok(Buffer.byteLength(text) - Buffer.byteLength(partial) < 64 * 1024);
+  f.write('partial-gap', text);
+  expectState(f.turnState('partial-gap', cwd), 2, true);
+  assert.ok(f.reads.every(read => read.length <= 64 * 1024));
+});
+
+test('a failed append history read clears the cache and retries cold', () => {
+  let cache;
+  class ObservedMap extends Map {
+    constructor() { super(); cache = this; }
+  }
+  const f = fixture({ mapClass: ObservedMap });
+  const first = JSON.stringify(assistant(1, 'end_turn')) + '\n';
+  f.write('append-failure', first);
+  expectState(f.turnState('append-failure', cwd), 1, false);
+  const text = first + JSON.stringify(assistant(2, 'tool_use')) + '\n'
+    + JSON.stringify({ type: 'progress', padding: 'x'.repeat(140 * 1024) }) + '\n';
+  f.write('append-failure', text);
+  f.failNextRead(2); // final tail and append verification succeed; history fails
+  assert.equal(f.turnState('append-failure', cwd), null);
+  assert.equal(cache.size, 0);
+  expectState(f.turnState('append-failure', cwd), 2, true);
+  assert.equal(cache.size, 1);
+});
+
 test('a failed cold history read returns unknown and retries without retaining a partial turn', () => {
   let cache;
   class ObservedMap extends Map {
@@ -333,14 +409,14 @@ test('retained turn high-water marks are isolated and reset on rewritten or trun
   expectState(f.turnState('retained-a', cwd), 20, true);
   // A growing rewrite with changed bytes at the old tail offset is not an append,
   // even when file IDs are unavailable and mtime/ctime are reused.
-  f.write('retained-b', second + padding.replaceAll('x', 'y') + late + late, cwd, epoch, epoch);
+  f.write('retained-b', late + padding.replaceAll('x', 'y') + late + late, cwd, epoch, epoch);
   expectState(f.turnState('retained-b', cwd), 1, true);
   expectState(f.turnState('retained-a', cwd), 20, true);
   f.write('retained-a', late);
   expectState(f.turnState('retained-a', cwd), 1, true);
 });
 
-test('a new file identity resets retained ordering even when the previous bytes match', () => {
+test('a new file identity reconstructs matching history before a late event', () => {
   const f = fixture();
   const first = JSON.stringify(assistant(20, 'tool_use')) + '\n';
   const padding = JSON.stringify({ type: 'progress', padding: 'x'.repeat(70 * 1024) }) + '\n';
@@ -350,7 +426,8 @@ test('a new file identity resets retained ordering even when the previous bytes 
   expectState(f.turnState('retained-replacement', cwd), 20, true);
   f.remove('retained-replacement');
   f.write('retained-replacement', first + padding + JSON.stringify(assistant(1, 'end_turn')) + '\n', cwd, epoch, epoch);
-  expectState(f.turnState('retained-replacement', cwd), 1, false);
+  // The replacement's own history, like a cold poll, still orders 20 after 1.
+  expectState(f.turnState('retained-replacement', cwd), 20, true);
 });
 
 test('an appended undated boundary resets a retained dated high-water mark', () => {
