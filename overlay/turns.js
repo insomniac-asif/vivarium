@@ -8,8 +8,8 @@
 // The transcript is written as the turn happens and is always there. The newest
 // assistant record on the main chain carries a stop_reason: a finished turn
 // says end_turn (or stop_sequence / max_tokens / refusal), while a turn still
-// running says tool_use or nothing at all. Every poll validates the transcript
-// bytes; unchanged content can reuse its parsed turn state.
+// running says tool_use or nothing at all. Polls check a precise filesystem
+// change time and tail bytes, or validate the full snapshot without that metadata.
 const fs = require('fs');
 const { createHash } = require('crypto');
 const path = require('path');
@@ -39,7 +39,8 @@ function readTail(file, size, from = size) {
     // Recover complete records through `from` before decoding UTF-8. Scanning
     // from zero includes all history, even across long bookkeeping gaps.
     // Stopping at the first boundary can hide newer turns behind bookkeeping.
-    while (start > 0) {
+    // `null` requests only raw tail bytes for an unchanged snapshot check.
+    while (start > 0 && from !== null) {
       const length = Math.min(start, TAIL);
       const prefix = Buffer.alloc(length);
       start -= length;
@@ -92,25 +93,41 @@ function scan(text) {
   return state;
 }
 
-// { finishedAt, inFlight } or null when it cannot be told. Each poll reads a
-// 64KB tail extended to its first record boundary, then any remaining history.
-// Matching metadata and tail bytes cannot prove an unchanged prefix.
+// { finishedAt, inFlight } or null when it cannot be told. Changed snapshots
+// need complete history; unchanged polls can read just 64 KiB when precise
+// change metadata is available. Size, mtime and a matching tail alone cannot
+// distinguish a prefix rewrite, so coarse or missing metadata needs a full read.
 function turnState(sessionId, cwd) {
   const file = transcriptPath(sessionId, cwd);
   if (!file) return null;
   let st;
-  try { st = fs.statSync(file); } catch { cache.delete(file); return null; }
+  try {
+    st = fs.statSync(file, { bigint: true });
+    st = { ...st, size: Number(st.size), mtimeMs: typeof st.mtimeNs === 'bigint'
+      ? Number(st.mtimeNs / 1000000n) + Number(st.mtimeNs % 1000000n) / 1000000
+      : Number(st.mtimeMs) };
+  } catch { cache.delete(file); return null; }
+  const hit = cache.get(file);
+  const sameFile = hit && hit.dev === st.dev && hit.ino === st.ino;
+  // A fractional change time retains distinctions lost by millisecond stats.
+  // Missing identity or whole-millisecond times take the conservative path.
+  const ctimeNs = typeof st.dev === 'bigint' && typeof st.ino === 'bigint' && st.ino > 0n &&
+    typeof st.ctimeNs === 'bigint' && st.ctimeNs % 1000000n > 0n ? st.ctimeNs : null;
   let records;
   try {
+    if (sameFile && hit.size === st.size && hit.mtime === st.mtimeMs &&
+        ctimeNs !== null && hit.ctimeNs === ctimeNs) {
+      if (readTail(file, st.size, null).equals(hit.tail)) return hit.state;
+    }
     const tail = readTail(file, st.size);
     records = tail.length < st.size ? readTail(file, st.size, 0) : tail;
   } catch { cache.delete(file); return null; }
   const digest = createHash('sha256').update(records).digest('hex');
-  const hit = cache.get(file);
-  const sameFile = hit && hit.dev === st.dev && hit.ino === st.ino;
   const unchanged = sameFile && hit.size === st.size && hit.digest === digest;
-  // Reuse the parsed turn only after validating all current transcript bytes.
-  if (unchanged && hit.mtime === st.mtimeMs) return hit.state;
+  if (unchanged && hit.mtime === st.mtimeMs) {
+    hit.ctimeNs = ctimeNs;
+    return hit.state;
+  }
   let turn;
   try {
     // Never seed from cached history: a growing rewrite can preserve the
@@ -120,7 +137,9 @@ function turnState(sessionId, cwd) {
   // when the file last grew: a session that has written since it asked for
   // something has moved on from asking
   const state = turn ? { ...turn, writtenAt: st.mtimeMs } : null;
-  cache.set(file, { digest, size: st.size, dev: st.dev, ino: st.ino, mtime: st.mtimeMs, state });
+  // Copy only the tail so the cache does not retain the entire history buffer.
+  const tail = Buffer.from(records.subarray(Math.max(0, records.length - TAIL)));
+  cache.set(file, { digest, tail, ctimeNs, size: st.size, dev: st.dev, ino: st.ino, mtime: st.mtimeMs, state });
   return state;
 }
 

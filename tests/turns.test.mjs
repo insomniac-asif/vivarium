@@ -25,9 +25,10 @@ function interruption(seconds) {
 
 // Execute the real module with only an in-memory transcript filesystem. Never
 // consult the user's home, transcripts, hooks, Electron, or a live service.
-function fixture({ pathModule = path, home = '/offline-home', fileIds = true, statOverrides = {} } = {}) {
+function fixture({ pathModule = path, home = '/offline-home', fileIds = true, preciseTimes = false, statOverrides = {} } = {}) {
   const files = new Map();
   const reads = [];
+  const hashes = [];
   let clock = epoch;
   let inode = 0;
   let failRead = 0;
@@ -36,8 +37,15 @@ function fixture({ pathModule = path, home = '/offline-home', fileIds = true, st
     return files.get(file);
   };
   const fs = {
-    statSync(file) {
+    statSync(file, options) {
       const { bytes, mtimeMs, ctimeMs, ino } = fileAt(file);
+      if (preciseTimes && options?.bigint) {
+        return {
+          size: BigInt(bytes.length), mtimeMs: BigInt(mtimeMs), ctimeMs: BigInt(ctimeMs),
+          mtimeNs: BigInt(mtimeMs) * 1000000n, ctimeNs: BigInt(ctimeMs) * 1000000n + 100n,
+          ino: fileIds ? BigInt(ino) : 0n, dev: fileIds ? 1n : 0n, ...statOverrides,
+        };
+      }
       return { size: bytes.length, mtimeMs, ctimeMs, ino: fileIds ? ino : 0, dev: fileIds ? 1 : 0, ...statOverrides };
     },
     openSync(file) { fileAt(file); return file; },
@@ -53,7 +61,14 @@ function fixture({ pathModule = path, home = '/offline-home', fileIds = true, st
     module, Buffer,
     require(name) {
       if (name === 'fs') return fs;
-      if (name === 'crypto') return { createHash };
+      if (name === 'crypto') return {
+        createHash(...args) {
+          const hash = createHash(...args);
+          const update = hash.update.bind(hash);
+          hash.update = data => { hashes.push(Buffer.byteLength(data)); return update(data); };
+          return hash;
+        },
+      };
       if (name === 'path') return pathModule;
       if (name === 'os') return { homedir: () => home };
       throw new Error('unexpected dependency: ' + name);
@@ -61,7 +76,7 @@ function fixture({ pathModule = path, home = '/offline-home', fileIds = true, st
   }, { filename: 'overlay/turns.js' });
   const { turnState, transcriptPath } = module.exports;
   return {
-    turnState, transcriptPath, reads,
+    turnState, transcriptPath, reads, hashes,
     write(sessionId, records, project = cwd, mtimeMs = clock + 1, ctimeMs = ++clock) {
       const text = typeof records === 'string' ? records
         : records.map(record => JSON.stringify(record)).join('\n') + '\n';
@@ -100,6 +115,85 @@ test('normal turn progression and unchanged polls reuse parsed state after readi
     f.write('normal', records);
     expectState(f.turnState('normal', cwd), seconds, inFlight);
   }
+});
+
+test('unchanged large transcripts read at most 64 KiB and avoid hashing history per poll', () => {
+  const f = fixture({ preciseTimes: true });
+  for (const [session, padding] of [
+    ['many-records', (JSON.stringify({ type: 'progress', padding: 'x'.repeat(100) }) + '\n').repeat(8000)],
+    ['oversized-record', JSON.stringify({ type: 'progress', padding: 'x'.repeat(64 * 1024 * 1024) }) + '\n'],
+  ]) {
+    f.write(session, JSON.stringify(assistant(20, 'tool_use')) + '\n' + padding
+      + JSON.stringify(assistant(10, 'end_turn')) + '\n');
+    const state = f.turnState(session, cwd);
+    expectState(state, 20, true);
+    for (let poll = 0; poll < 3; poll++) {
+      const reads = f.reads.length;
+      const hashes = f.hashes.length;
+      assert.equal(f.turnState(session, cwd), state);
+      const bytes = f.reads.slice(reads).reduce((total, read) => total + read.length, 0);
+      assert.ok(bytes > 0 && bytes <= 64 * 1024, `unchanged ${session} read ${bytes} bytes`);
+      assert.equal(f.hashes.slice(hashes).reduce((total, length) => total + length, 0), 0);
+    }
+  }
+});
+
+test('a precise change-time update invalidates an unchanged tail and preserved millisecond metadata', () => {
+  const statOverrides = { ctimeNs: BigInt(epoch) * 1000000n + 100n };
+  const f = fixture({ preciseTimes: true, statOverrides });
+  const first = JSON.stringify(assistant(20, 'tool_use')) + '\n';
+  const replacement = JSON.stringify(assistant(5, 'tool_use')) + '\n';
+  const suffix = (JSON.stringify({ type: 'progress', padding: 'x'.repeat(100) }) + '\n').repeat(800)
+    + JSON.stringify(assistant(10, 'end_turn')) + '\n';
+  assert.equal(Buffer.byteLength(first), Buffer.byteLength(replacement));
+  f.write('precise-reset', first + suffix, cwd, epoch, epoch);
+  const original = f.turnState('precise-reset', cwd);
+  expectState(original, 20, true);
+  assert.equal(f.turnState('precise-reset', cwd), original);
+  f.write('precise-reset', replacement + suffix, cwd, epoch, epoch);
+  statOverrides.ctimeNs += 100n;
+  const rewritten = f.turnState('precise-reset', cwd);
+  expectState(rewritten, 10, false);
+  assert.equal(rewritten.writtenAt, original.writtenAt);
+  // A metadata-only change must refresh the token after validating the bytes.
+  statOverrides.ctimeNs += 100n;
+  assert.equal(f.turnState('precise-reset', cwd), rewritten);
+  const reads = f.reads.length;
+  const hashes = f.hashes.length;
+  assert.equal(f.turnState('precise-reset', cwd), rewritten);
+  assert.equal(f.reads.slice(reads).reduce((total, read) => total + read.length, 0), 64 * 1024);
+  assert.equal(f.hashes.length, hashes);
+});
+
+test('coarse change times or missing identity require full prefix validation', () => {
+  for (const statOverrides of [
+    { ctimeNs: undefined }, { ctimeNs: 0n }, { ctimeNs: BigInt(epoch) * 1000000n },
+    { ino: 0n }, { ino: undefined }, { dev: undefined },
+  ]) {
+    const f = fixture({ preciseTimes: true, statOverrides });
+    const suffix = (JSON.stringify({ type: 'progress', padding: 'x'.repeat(100) }) + '\n').repeat(800)
+      + JSON.stringify(assistant(10, 'end_turn')) + '\n';
+    f.write('fallback', JSON.stringify(assistant(20, 'tool_use')) + '\n' + suffix, cwd, epoch, epoch);
+    expectState(f.turnState('fallback', cwd), 20, true);
+    f.write('fallback', JSON.stringify(assistant(5, 'tool_use')) + '\n' + suffix, cwd, epoch, epoch);
+    const reads = f.reads.length;
+    expectState(f.turnState('fallback', cwd), 10, false);
+    assert.ok(f.reads.slice(reads).some(read => read.position === 0));
+  }
+});
+
+test('matching precise change times cannot hide changed tail content or a cached null', () => {
+  const f = fixture({ preciseTimes: true });
+  const valid = JSON.stringify(assistant(9, 'tool_use')) + '\n';
+  f.write('precise-tail', valid, cwd, epoch, epoch);
+  expectState(f.turnState('precise-tail', cwd), 9, true);
+  f.write('precise-tail', valid.replace('tool_use', 'end_turn'), cwd, epoch, epoch);
+  expectState(f.turnState('precise-tail', cwd), 9, false);
+  f.write('precise-tail', valid.replace('{', '!'), cwd, epoch, epoch);
+  assert.equal(f.turnState('precise-tail', cwd), null);
+  assert.equal(f.turnState('precise-tail', cwd), null);
+  f.write('precise-tail', valid, cwd, epoch, epoch);
+  expectState(f.turnState('precise-tail', cwd), 9, true);
 });
 
 test('duplicate working and finished records leave turn state unchanged', () => {
@@ -675,13 +769,15 @@ test('identical or unavailable file identity metadata cannot hide changed tail c
 });
 
 test('an unreadable unchanged tail cannot return a previously cached turn', () => {
-  const f = fixture();
-  f.write('cached-read-error', [assistant(1, 'end_turn')]);
-  expectState(f.turnState('cached-read-error', cwd), 1, false);
-  f.failNextRead();
-  assert.equal(f.turnState('cached-read-error', cwd), null);
-  expectState(f.turnState('cached-read-error', cwd), 1, false);
-  assert.equal(f.reads.length, 3);
+  for (const preciseTimes of [false, true]) {
+    const f = fixture({ preciseTimes });
+    f.write('cached-read-error', [assistant(1, 'end_turn')]);
+    expectState(f.turnState('cached-read-error', cwd), 1, false);
+    f.failNextRead();
+    assert.equal(f.turnState('cached-read-error', cwd), null);
+    expectState(f.turnState('cached-read-error', cwd), 1, false);
+    assert.equal(f.reads.length, 3);
+  }
 });
 
 test('transient read failures return unknown and retry without a metadata change', () => {
