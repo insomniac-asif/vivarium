@@ -105,19 +105,17 @@ function turnState(sessionId, cwd) {
   const hit = cache.get(file);
   const sameFile = hit && hit.dev === st.dev && hit.ino === st.ino;
   const unchanged = sameFile && hit.size === st.size && hit.tail.equals(tail);
+  // A changed mtime can signal a same-size rewrite before the matching tail.
+  // Reuse the cached turn only while the tail and mtime still match.
   if (unchanged && hit.mtime === st.mtimeMs) return hit.state;
   let turn;
   try {
     // Growth alone can also be a rewrite. Compare the previous tail at its
     // original byte offset, even when the new tail no longer overlaps it.
     const appended = sameFile && st.size > hit.size && readTail(file, hit.size).equals(hit.tail);
-    if (unchanged) {
-      turn = hit.turn;
-    } else {
-      const from = appended ? hit.size : 0;
-      const records = st.size - tail.length > from ? readTail(file, st.size, from) : tail;
-      turn = scan(records.toString('utf8'), appended ? hit.turn : null);
-    }
+    const from = appended ? hit.size : 0;
+    const records = st.size - tail.length > from ? readTail(file, st.size, from) : tail;
+    turn = scan(records.toString('utf8'), appended ? hit.turn : null);
   } catch { cache.delete(file); return null; }
   // when the file last grew: a session that has written since it asked for
   // something has moved on from asking

@@ -543,6 +543,40 @@ test('same-size rewrites with preserved mtime invalidate cached state and cached
   assert.equal(f.reads.length, 4);
 });
 
+for (const [newReason, oldReason, inFlight] of [
+  ['tool_use', 'end_turn', true],
+  ['end_turn', 'tool_use', false],
+]) {
+  test('a same-size prefix rewrite clears an out-of-tail ' + newReason + ' high-water mark', () => {
+    const f = fixture();
+    const first = JSON.stringify(assistant(20, newReason)) + '\n';
+    const replacement = JSON.stringify(assistant(5, newReason)) + '\n';
+    const suffix = (JSON.stringify({ type: 'progress', padding: 'x'.repeat(100) }) + '\n').repeat(800)
+      + JSON.stringify(assistant(10, oldReason)) + '\n';
+    assert.equal(Buffer.byteLength(first), Buffer.byteLength(replacement));
+    assert.ok(Buffer.byteLength(suffix) > 64 * 1024);
+    f.write('prefix-rewrite', first + suffix);
+    const original = f.turnState('prefix-rewrite', cwd);
+    expectState(original, 20, inFlight);
+    assert.equal(f.turnState('prefix-rewrite', cwd), original);
+    const reads = f.reads.length;
+    // The prefix and mtime change; file identity, size and tail match.
+    const writtenAt = f.write('prefix-rewrite', replacement + suffix);
+    const rewritten = f.turnState('prefix-rewrite', cwd);
+    expectState(rewritten, 10, !inFlight);
+    assert.equal(rewritten.writtenAt, writtenAt);
+    assert.notEqual(writtenAt, original.writtenAt);
+    assert.ok(f.reads.slice(reads).some(read => read.position === 0));
+    assert.equal(f.turnState('prefix-rewrite', cwd), rewritten);
+    // Subsequent late appends must compare against the replacement history.
+    const late = replacement + suffix + JSON.stringify(assistant(7, newReason)) + '\n';
+    f.write('prefix-rewrite', late);
+    expectState(f.turnState('prefix-rewrite', cwd), 10, !inFlight);
+    f.write('prefix-rewrite', late + JSON.stringify(assistant(15, newReason)) + '\n');
+    expectState(f.turnState('prefix-rewrite', cwd), 15, inFlight);
+  });
+}
+
 test('identical or unavailable file identity metadata cannot hide changed tail content', () => {
   for (const statOverrides of [
     { dev: 0, ino: 0, ctimeMs: epoch },
