@@ -865,6 +865,31 @@ test('a partial last line is ignored until complete, including interruption reco
   }
 });
 
+test('a complete 71815-byte latest assistant ends the turn on cold scans and verified appends', t => {
+  const latest = assistant(2, 'end_turn', { message: { content: '', stop_reason: 'end_turn' } });
+  latest.message.content = 'x'.repeat(71815 - Buffer.byteLength(JSON.stringify(latest)));
+  const line = JSON.stringify(latest);
+  assert.equal(Buffer.byteLength(line), 71815);
+  let cases = 0;
+  for (const appended of [false, true]) {
+    for (const ending of ['\n', '']) {
+      const f = fixture();
+      const first = JSON.stringify(assistant(1, 'tool_use')) + '\n';
+      if (appended) {
+        f.write('reported-large-turn', first);
+        expectState(f.turnState('reported-large-turn', cwd), 1, true);
+      }
+      f.write('reported-large-turn', first + line + ending);
+      const state = f.turnState('reported-large-turn', cwd);
+      expectState(state, 2, false);
+      assert.ok(f.reads.every(read => read.length <= 64 * 1024));
+      assert.equal(f.turnState('reported-large-turn', cwd), state);
+      cases++;
+    }
+  }
+  t.diagnostic(`${cases} cases: 71815-byte completion supersedes the older in-flight state`);
+});
+
 for (const appended of [false, true]) {
   test(`${appended ? 'verified appends' : 'cold scans'} retain large latest turn events with bounded reads`, t => {
     const f = fixture();
