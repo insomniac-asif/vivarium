@@ -5,7 +5,7 @@
 // arrived is indistinguishable from a turn still running, and a session stuck
 // that way would sit on the pet claiming to work until its process exited.
 //
-// The transcript is written as the turn happens and is always there. The last
+// The transcript is written as the turn happens and is always there. The newest
 // assistant record on the main chain carries a stop_reason: a finished turn
 // says end_turn (or stop_sequence / max_tokens / refusal), while a turn still
 // running says tool_use or nothing at all. Only the tail is ever read.
@@ -16,8 +16,10 @@ const os = require('os');
 const PROJECTS = path.join(os.homedir(), '.claude', 'projects');
 const DONE = new Set(['end_turn', 'stop_sequence', 'max_tokens', 'refusal']);
 const TAIL = 64 * 1024;
+const CACHE_LIMIT = 128;
 
-const cache = new Map();   // session id -> { size, mtime, state }
+// Retain at most 8 MiB of tails. Evicted sessions resume with a cold tail scan.
+const cache = new Map();   // transcript path -> tail, file identity and turn high-water mark
 
 // Claude Code names a project directory after the working directory with every
 // character that is not a letter or digit replaced by a dash.
@@ -30,55 +32,80 @@ function readTail(file, size) {
   const len = Math.min(size, TAIL);
   const buf = Buffer.alloc(len);
   const fd = fs.openSync(file, 'r');
-  try { fs.readSync(fd, buf, 0, len, size - len); } finally { fs.closeSync(fd); }
-  return buf.toString('utf8');
+  try {
+    if (fs.readSync(fd, buf, 0, len, size - len) !== len) throw new Error('short transcript read');
+  } finally { fs.closeSync(fd); }
+  return buf;
 }
 
-function scan(text) {
+function scan(text, previous = null) {
   const lines = text.split('\n');
-  for (let i = lines.length - 1; i >= 0; i--) {
-    const line = lines[i];
-    if (!line || line[0] !== '{') continue;          // also drops the partial first line
-    // a subagent's transcript is interleaved here; it is not the session's turn
-    if (line.indexOf('"isSidechain":true') >= 0) continue;
-    if (line.indexOf('"type":"assistant"') < 0) {
-      // an interrupted turn ends without an assistant record
-      if (line.indexOf('[Request interrupted by user]') < 0) continue;
-      try {
-        const o = JSON.parse(line);
-        // a turn the user cut short, which is not the same as one that finished
-        return { finishedAt: Date.parse(o.timestamp) || 0, inFlight: false, interrupted: true };
-      } catch { continue; }
-    }
+  let state = previous && previous.state;
+  let datedState = previous && previous.dated;
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i].trim();
+    if (!line || line[0] !== '{') continue;
     let o;
-    try { o = JSON.parse(line); } catch { continue; }
-    if (o.type !== 'assistant' || !o.message) continue;
-    const reason = o.message.stop_reason;
-    return {
-      finishedAt: Date.parse(o.timestamp) || 0,
-      inFlight: !DONE.has(reason),                   // null or tool_use: still going
+    try { o = JSON.parse(line); } catch { continue; } // includes partial lines
+    // Parse fields rather than matching JSON formatting. A subagent's
+    // transcript is interleaved here; it is not the session's turn.
+    if (o.isSidechain === true) continue;
+    const isAssistant = o.type === 'assistant' && o.message &&
+      typeof o.message === 'object' && !Array.isArray(o.message);
+    const content = o.message && o.message.content;
+    const marker = '[Request interrupted by user]';
+    // An interrupted turn ends without an assistant record. Quoted markers
+    // in bookkeeping, metadata or tool results are not user interruptions.
+    const interrupted = o.type === 'user' && (content === marker ||
+      (Array.isArray(content) && content.some(part => part && part.type === 'text' && part.text === marker)));
+    if (!isAssistant && !interrupted) continue;
+    const timestamp = Date.parse(o.timestamp);
+    const dated = Number.isFinite(timestamp);
+    // Keep the dated high-water mark across verified appends, even when its
+    // record has left the tail. Undated turns reset the dated run; equal
+    // timestamps retain append order. Track datedness separately from zero.
+    if (dated && datedState && state.finishedAt > timestamp) continue;
+    const reason = isAssistant ? o.message.stop_reason : null;
+    state = {
+      finishedAt: dated ? timestamp : 0,
+      inFlight: isAssistant && !DONE.has(reason),    // null or tool_use: still going
       // ran out of room or refused: the turn ended, but not well
-      interrupted: reason === 'max_tokens' || reason === 'refusal',
+      interrupted: interrupted || reason === 'max_tokens' || reason === 'refusal',
     };
+    datedState = dated;
   }
-  return null;
+  return { state, dated: datedState };
 }
 
-// { finishedAt, inFlight } or null when it cannot be told. Costs one stat while
-// nothing changes, and one 64KB read when it does.
+// { finishedAt, inFlight } or null when it cannot be told. Each poll stats and
+// reads a 64KB tail, plus at most 64KB to verify growth against the prior tail.
 function turnState(sessionId, cwd) {
   const file = transcriptPath(sessionId, cwd);
   if (!file) return null;
   let st;
-  try { st = fs.statSync(file); } catch { return null; }
-  const hit = cache.get(sessionId);
-  if (hit && hit.size === st.size && hit.mtime === st.mtimeMs) return hit.state;
-  let state = null;
-  try { state = scan(readTail(file, st.size)); } catch {}
+  try { st = fs.statSync(file); } catch { cache.delete(file); return null; }
+  let tail;
+  try { tail = readTail(file, st.size); } catch { cache.delete(file); return null; }
+  const hit = cache.get(file);
+  cache.delete(file); // reinsert successful polls as most recently used
+  const sameFile = hit && hit.dev === st.dev && hit.ino === st.ino;
+  const unchanged = sameFile && hit.size === st.size && hit.tail.equals(tail);
+  if (unchanged && hit.mtime === st.mtimeMs) {
+    cache.set(file, hit);
+    return hit.state;
+  }
+  let turn;
+  try {
+    // Growth alone can also be a rewrite. Compare the previous tail at its
+    // original byte offset, even when the new tail no longer overlaps it.
+    const appended = sameFile && st.size > hit.size && readTail(file, hit.size).equals(hit.tail);
+    turn = unchanged ? hit.turn : scan(tail.toString('utf8'), appended ? hit.turn : null);
+  } catch { cache.delete(file); return null; }
   // when the file last grew: a session that has written since it asked for
   // something has moved on from asking
-  if (state) state.writtenAt = st.mtimeMs;
-  cache.set(sessionId, { size: st.size, mtime: st.mtimeMs, state });
+  const state = turn.state ? { ...turn.state, writtenAt: st.mtimeMs } : null;
+  cache.set(file, { tail, size: st.size, dev: st.dev, ino: st.ino, mtime: st.mtimeMs, turn, state });
+  if (cache.size > CACHE_LIMIT) cache.delete(cache.keys().next().value);
   return state;
 }
 
