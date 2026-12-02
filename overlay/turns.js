@@ -79,30 +79,23 @@ function scan(text, previous = null) {
   return { state, dated: datedState };
 }
 
-// Replay the transcript without retaining the file or an
-// unbounded line. Records larger than 64 KiB are skipped. Carry bytes across
-// chunk boundaries so JSON and UTF-8 characters are not split.
+// Replay in bounded reads, retaining only the current JSONL record for parsing.
+// Records may exceed the tail size. Carry bytes across chunk boundaries so
+// JSON and UTF-8 characters are not split.
 function scanFrom(file, size, tail) {
   if (size === tail.length) return scan(tail.toString('utf8'));
   let turn = null;
-  let pending = Buffer.alloc(0);
-  let skipping = false;
+  let pending = [];
   const consume = chunk => {
     let start = 0;
     while (start < chunk.length) {
       const newline = chunk.indexOf(10, start);
       const end = newline < 0 ? chunk.length : newline;
-      const part = chunk.subarray(start, end);
-      if (!skipping) {
-        if (pending.length + part.length > TAIL) {
-          pending = Buffer.alloc(0);
-          skipping = true;
-        } else pending = Buffer.concat([pending, part]);
-      }
+      // History reads reuse their buffer, so retain copies until the record ends.
+      if (end > start) pending.push(Buffer.from(chunk.subarray(start, end)));
       if (newline < 0) break;
-      if (!skipping) turn = scan(pending.toString('utf8'), turn);
-      pending = Buffer.alloc(0);
-      skipping = false;
+      turn = scan(Buffer.concat(pending).toString('utf8'), turn);
+      pending = [];
       start = newline + 1;
     }
   };
@@ -120,7 +113,7 @@ function scanFrom(file, size, tail) {
     } finally { fs.closeSync(fd); }
   }
   consume(tail);
-  return scan(skipping ? '' : pending.toString('utf8'), turn);
+  return scan(Buffer.concat(pending).toString('utf8'), turn);
 }
 
 // { finishedAt, inFlight } or null when it cannot be told. Cold or changed files

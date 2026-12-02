@@ -198,7 +198,7 @@ for (const [reason, lateReason, inFlight] of [
   }
 }
 
-test('cold replay carries JSON and UTF-8 bytes across chunks and skips oversized lines', () => {
+test('cold replay carries JSON and UTF-8 bytes across chunks and ignores oversized non-turn records', () => {
   const f = fixture();
   const empty = JSON.stringify({ type: 'progress', padding: '' }) + '\n';
   const prefix = JSON.stringify({ type: 'progress',
@@ -913,12 +913,70 @@ test('a partial last line is ignored until complete, including interruption reco
   }
 });
 
-test('cold transcript scans use bounded reads and skip oversized records', () => {
+for (const [reason, previousReason, inFlight] of [
+  ['end_turn', 'tool_use', false],
+  ['tool_use', 'end_turn', true],
+]) {
+  for (const [warm, kib] of [[false, 70], [true, 70], [false, 140], [true, 140]]) {
+    test(`${warm ? 'warm' : 'cold'} replay honors the newest ${kib} KiB ${reason} record`, t => {
+      const f = fixture();
+      const first = JSON.stringify(assistant(20, previousReason)) + '\n';
+      const latest = JSON.stringify(assistant(30, reason, { padding: 'x'.repeat(kib * 1024) }));
+      assert.ok(Buffer.byteLength(latest) > 64 * 1024);
+      if (warm) {
+        f.write('oversized-latest', first);
+        expectState(f.turnState('oversized-latest', cwd), 20, !inFlight);
+      }
+      // A valid final record needs no newline, even when it spans read chunks.
+      const text = first + latest;
+      const writtenAt = f.write('oversized-latest', text);
+      const reads = f.reads.length;
+      const state = f.turnState('oversized-latest', cwd);
+      expectState(state, 30, inFlight);
+      assert.equal(state.writtenAt, writtenAt);
+      const replayReads = f.reads.slice(reads);
+      const replayBytes = replayReads.reduce((bytes, read) => bytes + read.length, 0);
+      t.diagnostic(`${Buffer.byteLength(latest)}-byte latest record; replayed ${replayBytes} bytes in ${replayReads.length} reads`);
+      assert.ok(replayReads.every(read => read.length <= 64 * 1024));
+      assert.equal(replayBytes, Buffer.byteLength(text));
+      assert.equal(f.turnState('oversized-latest', cwd), state);
+      assert.equal(f.reads.length, reads + replayReads.length + 1);
+      // A following newline and a smaller late record must preserve the large turn.
+      f.write('oversized-latest', text + '\n' + JSON.stringify(assistant(25, previousReason)) + '\n');
+      expectState(f.turnState('oversized-latest', cwd), 30, inFlight);
+    });
+  }
+}
+
+test('oversized replay filters malformed and sidechain records and accepts completed turns and interruptions', () => {
+  const f = fixture();
+  const first = JSON.stringify(assistant(20, 'tool_use')) + '\n';
+  // Put identifying fields after multiple chunks of padding.
+  const padding = 'x'.repeat(140 * 1024);
+  const latest = JSON.stringify({ padding, ...assistant(30, 'end_turn') });
+  f.write('oversized-filter', first + latest.slice(0, -1));
+  expectState(f.turnState('oversized-filter', cwd), 20, true);
+  const completed = first + latest + '\n';
+  f.write('oversized-filter', completed);
+  expectState(f.turnState('oversized-filter', cwd), 30, false);
+  for (const ignored of [
+    JSON.stringify({ padding, ...assistant(40, 'tool_use', { isSidechain: true }) }),
+    JSON.stringify({ padding, ...assistant(40, 'tool_use') }).slice(0, -1),
+    JSON.stringify({ padding, type: 'progress', data: assistant(40, 'tool_use') }),
+  ]) {
+    f.write('oversized-filter', completed + ignored);
+    expectState(f.turnState('oversized-filter', cwd), 30, false);
+  }
+  f.write('oversized-filter', completed + JSON.stringify({ padding, ...interruption(40) }));
+  expectState(f.turnState('oversized-filter', cwd), 40, false, true);
+});
+
+test('cold transcript scans use bounded reads and preserve oversized turn ordering', () => {
   const f = fixture();
   const text = JSON.stringify(assistant(99, 'tool_use', { padding: 'x'.repeat(70 * 1024) }))
     + '\n' + JSON.stringify(assistant(1, 'end_turn')) + '\n';
   f.write('tail', text);
-  expectState(f.turnState('tail', cwd), 1, false);
+  expectState(f.turnState('tail', cwd), 99, true);
   assert.equal(f.reads.length, 2);
   assert.equal(f.reads[0].length, 64 * 1024);
   assert.equal(f.reads[0].position, Buffer.byteLength(text) - 64 * 1024);
