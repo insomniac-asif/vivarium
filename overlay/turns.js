@@ -145,9 +145,10 @@ function turnState(sessionId, cwd) {
   }
   let turn;
   try {
-    // Growth alone can also be a rewrite. Compare the previous tail at its
-    // original byte offset, even when the new tail no longer overlaps it.
-    const appended = sameFile && st.size > hit.size && readTail(file, hit.size).equals(hit.tail);
+    // A matching suffix cannot prove that an out-of-tail prefix survived a
+    // rewrite. Reuse state only when the cache covers the entire prior file.
+    const appended = sameFile && st.size > hit.size && hit.size === hit.tail.length &&
+      readTail(file, hit.size).equals(hit.tail);
     // Replay every appended byte, not just those still visible in the tail.
     // An unfinished last line may change as it grows; replay it cold
     // so a previously parsed final record cannot leave a stale high-water mark.

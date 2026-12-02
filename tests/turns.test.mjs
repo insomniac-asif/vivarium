@@ -760,6 +760,44 @@ for (const [previousReason, reason, inFlight] of [
   ['tool_use', 'end_turn', false],
   ['end_turn', 'tool_use', true],
 ]) {
+  test(`growing prefix rewrites reset an out-of-tail ${previousReason} turn despite a matching old tail`, t => {
+    const padding = JSON.stringify({ type: 'progress', padding: 'x'.repeat(70 * 1024) }) + '\n';
+    const original = JSON.stringify(assistant(20, previousReason)) + '\n' + padding;
+    const appended = JSON.stringify(assistant(2, reason)) + '\n';
+    const rewritten = JSON.stringify(assistant(1, reason)) + '\n' + padding + appended;
+    const originalBytes = Buffer.byteLength(original);
+    assert.equal(originalBytes, 71810);
+    assert.equal(Buffer.byteLength(rewritten), 71907);
+    // Truncate-and-regrow preserves the entire cached suffix at its old offset.
+    assert.deepEqual(Buffer.from(rewritten).subarray(originalBytes - 64 * 1024, originalBytes),
+      Buffer.from(original).subarray(-64 * 1024));
+    for (const fileIds of [true, false]) {
+      const f = fixture({ fileIds });
+      for (const session of ['append-control', 'growing-rewrite']) {
+        f.write(session, original, cwd, epoch, epoch);
+        expectState(f.turnState(session, cwd), 20, !inFlight);
+      }
+      // A real append must still ignore a late event, with or without file IDs.
+      f.write('append-control', original + appended, cwd, epoch + 1, epoch + 1);
+      expectState(f.turnState('append-control', cwd), 20, !inFlight);
+      // write() preserves the inode while replacing bytes before the old tail.
+      const writtenAt = f.write('growing-rewrite', rewritten, cwd, epoch + 1, epoch + 1);
+      const reads = f.reads.length;
+      const warm = f.turnState('growing-rewrite', cwd);
+      const cold = fixture({ fileIds });
+      cold.write('growing-rewrite', rewritten, cwd, writtenAt, epoch + 1);
+      const expected = cold.turnState('growing-rewrite', cwd);
+      expectState(expected, 2, inFlight);
+      expectState(warm, 2, inFlight);
+      assert.deepEqual({ ...warm }, { ...expected });
+      assert.equal(warm.writtenAt, writtenAt);
+      assert.ok(f.reads.slice(reads).every(read => read.length <= 64 * 1024));
+      assert.equal(f.turnState('growing-rewrite', cwd), warm);
+      expectState(f.turnState('append-control', cwd), 20, !inFlight);
+    }
+    t.diagnostic('71810 -> 71907 bytes; warm/cold parity and append controls with and without file IDs');
+  });
+
   test(`same-size prefix rewrites replay an out-of-tail ${reason} turn when mtime changes`, () => {
     const f = fixture();
     const padding = JSON.stringify({ type: 'progress', padding: 'x'.repeat(70 * 1024) }) + '\n';
