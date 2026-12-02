@@ -138,8 +138,8 @@ function turnState(sessionId, cwd) {
   cache.delete(file); // reinsert successful polls as most recently used
   const sameFile = hit && hit.dev === st.dev && hit.ino === st.ino;
   const unchanged = sameFile && hit.size === st.size && hit.tail.equals(tail);
-  // A changed mtime can reveal a prefix rewrite even with the same size and tail.
-  if (unchanged && hit.mtime === st.mtimeMs) {
+  // Either timestamp can reveal a prefix rewrite with the same size and tail.
+  if (unchanged && hit.mtime === st.mtimeMs && hit.ctime === st.ctimeMs) {
     cache.set(file, hit);
     return hit.state;
   }
@@ -159,7 +159,7 @@ function turnState(sessionId, cwd) {
   // when the file last grew: a session that has written since it asked for
   // something has moved on from asking
   const state = turn.state ? { ...turn.state, writtenAt: st.mtimeMs } : null;
-  cache.set(file, { tail, size: st.size, dev: st.dev, ino: st.ino, mtime: st.mtimeMs, turn, state });
+  cache.set(file, { tail, size: st.size, dev: st.dev, ino: st.ino, mtime: st.mtimeMs, ctime: st.ctimeMs, turn, state });
   if (cache.size > CACHE_LIMIT) cache.delete(cache.keys().next().value);
   return state;
 }

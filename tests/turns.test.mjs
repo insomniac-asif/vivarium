@@ -843,6 +843,54 @@ test('same-size prefix rewrites invalidate cached null and turn state when mtime
   assert.equal(f.turnState('null-prefix-rewrite', cwd), null);
 });
 
+test('ctime-only prefix rewrites invalidate cached turns and cached null despite unchanged mtime and tail', t => {
+  const padding = JSON.stringify({ type: 'progress', padding: 'x'.repeat(70 * 1024) }) + '\n';
+  let cases = 0;
+  for (const fileIds of [true, false]) {
+    for (const [before, after, seconds, inFlight] of [
+      [assistant(20, 'tool_use'), assistant(1, 'end_turn'), 1, false],
+      [assistant(20, 'end_turn'), assistant(1, 'tool_use'), 1, true],
+      [assistant(20, 'end_turn'), null, null, null],
+      [null, assistant(1, 'end_turn'), 1, false],
+    ]) {
+      const f = fixture({ fileIds });
+      const record = JSON.stringify(before || after) + '\n';
+      const invalid = record.replace('{', '!');
+      const original = (before ? JSON.stringify(before) + '\n' : invalid) + padding;
+      const rewritten = (after ? JSON.stringify(after) + '\n' : invalid) + padding;
+      assert.equal(Buffer.byteLength(original), Buffer.byteLength(rewritten));
+      assert.deepEqual(Buffer.from(original).subarray(-64 * 1024), Buffer.from(rewritten).subarray(-64 * 1024));
+      f.write('ctime-rewrite', original, cwd, epoch, epoch);
+      const previous = f.turnState('ctime-rewrite', cwd);
+      if (before) expectState(previous, 20, before.message.stop_reason === 'tool_use');
+      else assert.equal(previous, null);
+      assert.equal(f.turnState('ctime-rewrite', cwd), previous);
+
+      const reads = f.reads.length;
+      f.write('ctime-rewrite', rewritten, cwd, epoch, epoch + 1);
+      const warm = f.turnState('ctime-rewrite', cwd);
+      const cold = fixture({ fileIds });
+      cold.write('ctime-rewrite', rewritten, cwd, epoch, epoch + 1);
+      const expected = cold.turnState('ctime-rewrite', cwd);
+      if (after) {
+        expectState(warm, seconds, inFlight);
+        assert.equal(warm.writtenAt, epoch);
+        assert.deepEqual({ ...warm }, { ...expected });
+      } else {
+        assert.equal(warm, null);
+        assert.equal(expected, null);
+      }
+      const replayReads = f.reads.slice(reads);
+      assert.ok(replayReads.every(read => read.length <= 64 * 1024));
+      assert.equal(replayReads.reduce((bytes, read) => bytes + read.length, 0), Buffer.byteLength(rewritten));
+      assert.equal(f.turnState('ctime-rewrite', cwd), warm);
+      assert.equal(f.reads.length, reads + replayReads.length + 1);
+      cases++;
+    }
+  }
+  t.diagnostic(`${cases} ctime-only rewrites: warm/cold parity, unchanged polls, cached null, and absent file IDs`);
+});
+
 test('identical or unavailable file identity metadata cannot hide changed tail content', () => {
   for (const statOverrides of [
     { dev: 0, ino: 0, ctimeMs: epoch },
