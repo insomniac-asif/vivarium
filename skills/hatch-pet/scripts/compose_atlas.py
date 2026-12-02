@@ -78,17 +78,27 @@ def placements_from_manifest(frames_root, manifest_path, errors, warnings):
     """
     try:
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        if not isinstance(manifest, dict):
+            raise TypeError("manifest root must be an object")
         files = manifest["files"]
-    except (OSError, ValueError, KeyError) as exc:
+        if not isinstance(files, list):
+            raise TypeError("manifest 'files' must be a list")
+    except (OSError, TypeError, ValueError, KeyError) as exc:
         warnings.append(f"{manifest_path}: unusable manifest ({exc}); scanning layout")
         return None
 
     placements, claimed = [], {}
     for entry in files:
+        if not isinstance(entry, dict):
+            errors.append(f"manifest entry must be an object: {entry!r}")
+            continue
         try:
-            rel, row, col = entry["file"], int(entry["row"]), int(entry["col"])
+            rel = entry["file"]
+            if not isinstance(rel, str):
+                raise TypeError("file must be a string")
+            row, col = int(entry["row"]), int(entry["col"])
         except (TypeError, KeyError, ValueError):
-            errors.append(f"manifest entry missing file/row/col: {entry!r}")
+            errors.append(f"manifest entry missing/invalid file/row/col: {entry!r}")
             continue
         if not (0 <= row < ROWS and 0 <= col < COLUMNS):
             errors.append(f"{rel}: cell ({row},{col}) outside the 8x11 grid")
