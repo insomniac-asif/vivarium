@@ -21,7 +21,7 @@ const CACHE_LIMIT = 128;
 
 // Retain at most 8 MiB of tails. Evicted sessions reconstruct their high-water
 // mark from the transcript instead of retaining per-session data indefinitely.
-const cache = new Map();   // transcript path -> tail, file identity and turn high-water mark
+const cache = new Map();   // transcript path -> tail, file identity and turn state
 
 // Claude Code names a project directory after the working directory with every
 // character that is not a letter or digit replaced by a dash.
@@ -63,8 +63,8 @@ function scan(text, previous = null) {
     if (!isAssistant && !interrupted) continue;
     const timestamp = Date.parse(o.timestamp);
     const dated = Number.isFinite(timestamp);
-    // Keep the dated high-water mark across verified appends, even when its
-    // record has left the tail. Undated turns reset the dated run; equal
+    // Keep the dated high-water mark across chunks, even when its record has
+    // left the tail. Undated turns reset the dated run; equal
     // timestamps retain append order. Track datedness separately from zero.
     if (dated && datedState && state.finishedAt > timestamp) continue;
     const reason = isAssistant ? o.message.stop_reason : null;
@@ -79,12 +79,12 @@ function scan(text, previous = null) {
   return { state, dated: datedState };
 }
 
-// Replay from a known record boundary without retaining the file or an
+// Replay the transcript without retaining the file or an
 // unbounded line. Records larger than 64 KiB are skipped. Carry bytes across
 // chunk boundaries so JSON and UTF-8 characters are not split.
-function scanFrom(file, size, tail, start = 0, previous = null) {
-  if (start === 0 && size === tail.length) return scan(tail.toString('utf8'), previous);
-  let turn = previous;
+function scanFrom(file, size, tail) {
+  if (size === tail.length) return scan(tail.toString('utf8'));
+  let turn = null;
   let pending = Buffer.alloc(0);
   let skipping = false;
   const consume = chunk => {
@@ -107,11 +107,11 @@ function scanFrom(file, size, tail, start = 0, previous = null) {
     }
   };
   const prefix = size - tail.length;
-  if (start < prefix) {
-    const buf = Buffer.alloc(Math.min(prefix - start, TAIL));
+  if (prefix > 0) {
+    const buf = Buffer.alloc(Math.min(prefix, TAIL));
     const fd = fs.openSync(file, 'r');
     try {
-      for (let position = start; position < prefix;) {
+      for (let position = 0; position < prefix;) {
         const len = Math.min(buf.length, prefix - position);
         if (fs.readSync(fd, buf, 0, len, position) !== len) throw new Error('short transcript read');
         consume(buf.subarray(0, len));
@@ -119,13 +119,13 @@ function scanFrom(file, size, tail, start = 0, previous = null) {
       }
     } finally { fs.closeSync(fd); }
   }
-  consume(tail.subarray(Math.max(0, start - prefix)));
+  consume(tail);
   return scan(skipping ? '' : pending.toString('utf8'), turn);
 }
 
-// { finishedAt, inFlight } or null when it cannot be told. Verified growth
-// replays appended records; cold or rewritten files replay from the beginning.
-// Each read is at most 64 KiB, including the tail and append verification.
+// { finishedAt, inFlight } or null when it cannot be told. Cold or changed files
+// replay from the beginning: a matching old tail cannot prove an intact prefix.
+// Each read is at most 64 KiB, including the tail and transcript history.
 function turnState(sessionId, cwd) {
   const file = transcriptPath(sessionId, cwd);
   if (!file) return null;
@@ -144,20 +144,12 @@ function turnState(sessionId, cwd) {
   }
   let turn;
   try {
-    // Growth alone can also be a rewrite. Compare the previous tail at its
-    // original byte offset, even when the new tail no longer overlaps it.
-    const appended = sameFile && st.size > hit.size && readTail(file, hit.size).equals(hit.tail);
-    // Replay every appended byte, not just those still visible in the tail.
-    // An unfinished last line may change or become oversized; replay it cold
-    // so a previously parsed final record cannot leave a stale high-water mark.
-    turn = appended && hit.tail[hit.tail.length - 1] === 10
-      ? scanFrom(file, st.size, tail, hit.size, hit.turn)
-      : scanFrom(file, st.size, tail);
+    turn = scanFrom(file, st.size, tail);
   } catch { cache.delete(file); return null; }
   // when the file last grew: a session that has written since it asked for
   // something has moved on from asking
   const state = turn.state ? { ...turn.state, writtenAt: st.mtimeMs } : null;
-  cache.set(file, { tail, size: st.size, dev: st.dev, ino: st.ino, mtime: st.mtimeMs, ctime: st.ctimeMs, turn, state });
+  cache.set(file, { tail, size: st.size, dev: st.dev, ino: st.ino, mtime: st.mtimeMs, ctime: st.ctimeMs, state });
   if (cache.size > CACHE_LIMIT) cache.delete(cache.keys().next().value);
   return state;
 }

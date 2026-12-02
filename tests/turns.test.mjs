@@ -236,7 +236,7 @@ for (const [reason, previousReason, inFlight] of [
   ['tool_use', 'end_turn', true],
   ['end_turn', 'tool_use', false],
 ]) {
-  test(`a large verified append replays an out-of-tail ${reason} turn`, () => {
+  test(`a large append replays an out-of-tail ${reason} turn`, () => {
     const f = fixture();
     let text = JSON.stringify(assistant(1, previousReason)) + '\n';
     f.write('append-gap', text);
@@ -301,7 +301,7 @@ test('a failed append history read clears the cache and retries cold', () => {
   const text = first + JSON.stringify(assistant(2, 'tool_use')) + '\n'
     + JSON.stringify({ type: 'progress', padding: 'x'.repeat(140 * 1024) }) + '\n';
   f.write('append-failure', text);
-  f.failNextRead(2); // final tail and append verification succeed; history fails
+  f.failNextRead(2); // final tail and first history chunk succeed; second chunk fails
   assert.equal(f.turnState('append-failure', cwd), null);
   assert.equal(cache.size, 0);
   expectState(f.turnState('append-failure', cwd), 2, true);
@@ -790,6 +790,50 @@ for (const [previousReason, reason, inFlight, changedTime] of [
     assert.equal(f.turnState('prefix-rewrite', cwd), warm);
     assert.equal(f.reads.length, reads + replayReads.length + 1);
   });
+}
+
+for (const [changedTime, mtimeStep, ctimeStep] of [
+  ['mtime and ctime', 1, 1],
+  ['mtime', 1, 0],
+  ['ctime', 0, 1],
+  ['neither timestamp', 0, 0],
+]) {
+  for (const [previousReason, reason, inFlight] of [
+    ['tool_use', 'end_turn', false],
+    ['end_turn', 'tool_use', true],
+  ]) {
+    test(`growing prefix rewrites replay an out-of-tail ${reason} turn with ${changedTime} changed`, t => {
+      const f = fixture();
+      const padding = JSON.stringify({ type: 'progress', padding: 'x'.repeat(70 * 1024) }) + '\n';
+      const original = JSON.stringify(assistant(20, previousReason)) + '\n' + padding;
+      const rewritten = JSON.stringify(assistant(1, reason)) + '\n' + padding;
+      assert.equal(Buffer.byteLength(original), Buffer.byteLength(rewritten));
+      const oldSize = Buffer.byteLength(original);
+      const text = rewritten + JSON.stringify({ type: 'progress', data: 'append' }) + '\n';
+      // Preserve every byte checked by the old append verifier at its original offset.
+      assert.deepEqual(Buffer.from(text).subarray(oldSize - 64 * 1024, oldSize),
+        Buffer.from(original).subarray(-64 * 1024));
+      f.write('growing-prefix-rewrite', original, cwd, epoch, epoch);
+      expectState(f.turnState('growing-prefix-rewrite', cwd), 20, !inFlight);
+      const writtenAt = f.write('growing-prefix-rewrite', text, cwd,
+        epoch + mtimeStep, epoch + ctimeStep);
+      const reads = f.reads.length;
+      const warm = f.turnState('growing-prefix-rewrite', cwd);
+      const cold = fixture();
+      cold.write('growing-prefix-rewrite', text, cwd, writtenAt, epoch + ctimeStep);
+      const expected = cold.turnState('growing-prefix-rewrite', cwd);
+      expectState(expected, 1, inFlight);
+      expectState(warm, 1, inFlight);
+      assert.deepEqual({ ...warm }, { ...expected });
+      const replayReads = f.reads.slice(reads);
+      const replayBytes = replayReads.reduce((bytes, read) => bytes + read.length, 0);
+      t.diagnostic(`${oldSize} -> ${Buffer.byteLength(text)} bytes; replayed ${replayBytes} bytes in ${replayReads.length} reads`);
+      assert.ok(replayReads.every(read => read.length <= 64 * 1024));
+      assert.equal(replayBytes, Buffer.byteLength(text));
+      assert.equal(f.turnState('growing-prefix-rewrite', cwd), warm);
+      assert.equal(f.reads.length, reads + replayReads.length + 1);
+    });
+  }
 }
 
 for (const changedTime of ['mtime', 'ctime']) {
