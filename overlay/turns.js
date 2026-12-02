@@ -8,8 +8,8 @@
 // The transcript is written as the turn happens and is always there. The newest
 // assistant record on the main chain carries a stop_reason: a finished turn
 // says end_turn (or stop_sequence / max_tokens / refusal), while a turn still
-// running says tool_use or nothing at all. Polls check a precise filesystem
-// change time and tail bytes, or validate the full snapshot without that metadata.
+// running says tool_use or nothing at all. Polls validate the current bytes;
+// metadata and a matching tail cannot rule out a rewritten prefix.
 const fs = require('fs');
 const { createHash } = require('crypto');
 const path = require('path');
@@ -17,9 +17,10 @@ const os = require('os');
 
 const PROJECTS = path.join(os.homedir(), '.claude', 'projects');
 const DONE = new Set(['end_turn', 'stop_sequence', 'max_tokens', 'refusal']);
-const TAIL = 64 * 1024;
+const CHUNK = 64 * 1024;
+const MAX_CACHE = 128;
 
-const cache = new Map();   // transcript path -> digest, file identity and turn state
+const cache = new Map();   // transcript path -> digest, record checkpoint and turn state
 
 // Claude Code names a project directory after the working directory with every
 // character that is not a letter or digit replaced by a dash.
@@ -28,36 +29,10 @@ function transcriptPath(sessionId, cwd) {
   return path.join(PROJECTS, String(cwd).replace(/[^A-Za-z0-9]/g, '-'), sessionId + '.jsonl');
 }
 
-function readTail(file, size, from = size) {
-  const len = Math.min(size, TAIL);
-  const buf = Buffer.alloc(len);
-  const chunks = [buf];
-  let start = size - len;
-  const fd = fs.openSync(file, 'r');
-  try {
-    if (fs.readSync(fd, buf, 0, len, start) !== len) throw new Error('short transcript read');
-    // Recover complete records through `from` before decoding UTF-8. Scanning
-    // from zero includes all history, even across long bookkeeping gaps.
-    // Stopping at the first boundary can hide newer turns behind bookkeeping.
-    // `null` requests only raw tail bytes for an unchanged snapshot check.
-    while (start > 0 && from !== null) {
-      const length = Math.min(start, TAIL);
-      const prefix = Buffer.alloc(length);
-      start -= length;
-      if (fs.readSync(fd, prefix, 0, length, start) !== length) throw new Error('short transcript read');
-      const boundary = from > start
-        ? prefix.lastIndexOf(10, Math.min(length - 1, from - start - 1)) : -1;
-      chunks.push(boundary < 0 ? prefix : prefix.subarray(boundary + 1));
-      if (boundary >= 0) break;
-    }
-  } finally { fs.closeSync(fd); }
-  return chunks.length === 1 ? buf : Buffer.concat(chunks.reverse());
-}
-
-function scan(text) {
+function scan(text, previous) {
   const lines = text.split('\n');
-  let state;
-  let datedState;
+  let state = previous?.state;
+  let datedState = previous?.datedState;
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i].trim();
     if (!line || line[0] !== '{') continue;
@@ -90,13 +65,66 @@ function scan(text) {
     };
     datedState = dated;
   }
-  return state;
+  return state ? { state, datedState } : undefined;
 }
 
-// { finishedAt, inFlight } or null when it cannot be told. Changed snapshots
-// need complete history; unchanged polls can read just 64 KiB when precise
-// change metadata is available. Size, mtime and a matching tail alone cannot
-// distinguish a prefix rewrite, so coarse or missing metadata needs a full read.
+function readSnapshot(file, size, hit) {
+  const fd = fs.openSync(file, 'r');
+  const buffer = Buffer.alloc(Math.min(size, CHUNK));
+  let hash = createHash('sha256');
+  const read = (position, end) => {
+    const length = Math.min(buffer.length, end - position);
+    if (fs.readSync(fd, buffer, 0, length, position) !== length) throw new Error('short transcript read');
+    return buffer.subarray(0, length);
+  };
+  try {
+    // Validate every previously observed byte before seeding an append scan.
+    // Hashing in bounded chunks avoids copying/splitting/parsing old history.
+    let append = false;
+    if (hit && hit.size <= size) {
+      for (let position = 0; position < hit.size; position += buffer.length) {
+        hash.update(read(position, hit.size));
+      }
+      append = hash.copy().digest('hex') === hit.digest;
+      if (append && size === hit.size) return { ...hit, unchanged: true };
+    }
+    let turn = append ? hit.completeTurn : undefined;
+    let completeTurn = turn;
+    let completeSize = append ? hit.completeSize : 0;
+    let pending = [];
+    const consume = (chunk, position) => {
+      const boundary = chunk.lastIndexOf(10);
+      if (boundary >= 0) {
+        const records = chunk.subarray(0, boundary + 1);
+        const text = pending.length ? Buffer.concat([...pending, records]) : records;
+        turn = scan(text.toString('utf8'), turn);
+        completeTurn = turn;
+        completeSize = position + boundary + 1;
+        pending = [];
+      }
+      if (boundary + 1 < chunk.length) pending.push(Buffer.from(chunk.subarray(boundary + 1)));
+    };
+    if (!append && hit && hit.size === size && size <= CHUNK) {
+      // A small replacement is still in the validation buffer.
+      consume(buffer, 0);
+    } else {
+      if (!append) hash = createHash('sha256');
+      for (let position = completeSize; position < size; position += buffer.length) {
+        const chunk = read(position, size);
+        // The validated prefix is already hashed. Re-read only an unfinished
+        // last record, with its pre-record state, so partial/undated JSON works.
+        const hashed = append ? Math.max(0, hit.size - position) : 0;
+        if (hashed < chunk.length) hash.update(chunk.subarray(hashed));
+        consume(chunk, position);
+      }
+    }
+    if (pending.length) turn = scan(Buffer.concat(pending).toString('utf8'), turn);
+    return { digest: hash.digest('hex'), completeSize, completeTurn, turn };
+  } finally { fs.closeSync(fd); }
+}
+
+// { finishedAt, inFlight } or null when it cannot be told. Complete-prefix
+// digests detect resets even when identity, timestamps, size and tail match.
 function turnState(sessionId, cwd) {
   const file = transcriptPath(sessionId, cwd);
   if (!file) return null;
@@ -109,37 +137,20 @@ function turnState(sessionId, cwd) {
   } catch { cache.delete(file); return null; }
   const hit = cache.get(file);
   const sameFile = hit && hit.dev === st.dev && hit.ino === st.ino;
-  // A fractional change time retains distinctions lost by millisecond stats.
-  // Missing identity or whole-millisecond times take the conservative path.
-  const ctimeNs = typeof st.dev === 'bigint' && typeof st.ino === 'bigint' && st.ino > 0n &&
-    typeof st.ctimeNs === 'bigint' && st.ctimeNs % 1000000n > 0n ? st.ctimeNs : null;
-  let records;
+  let snapshot;
   try {
-    if (sameFile && hit.size === st.size && hit.mtime === st.mtimeMs &&
-        ctimeNs !== null && hit.ctimeNs === ctimeNs) {
-      if (readTail(file, st.size, null).equals(hit.tail)) return hit.state;
-    }
-    const tail = readTail(file, st.size);
-    records = tail.length < st.size ? readTail(file, st.size, 0) : tail;
-  } catch { cache.delete(file); return null; }
-  const digest = createHash('sha256').update(records).digest('hex');
-  const unchanged = sameFile && hit.size === st.size && hit.digest === digest;
-  if (unchanged && hit.mtime === st.mtimeMs) {
-    hit.ctimeNs = ctimeNs;
-    return hit.state;
-  }
-  let turn;
-  try {
-    // Never seed from cached history: a growing rewrite can preserve the
-    // entire old tail while removing the event that supplied its turn state.
-    turn = scan(records.toString('utf8'));
+    snapshot = readSnapshot(file, st.size, sameFile ? hit : null);
   } catch { cache.delete(file); return null; }
   // when the file last grew: a session that has written since it asked for
   // something has moved on from asking
-  const state = turn ? { ...turn, writtenAt: st.mtimeMs } : null;
-  // Copy only the tail so the cache does not retain the entire history buffer.
-  const tail = Buffer.from(records.subarray(Math.max(0, records.length - TAIL)));
-  cache.set(file, { digest, tail, ctimeNs, size: st.size, dev: st.dev, ino: st.ino, mtime: st.mtimeMs, state });
+  const state = snapshot.unchanged && hit.mtime === st.mtimeMs ? hit.state
+    : snapshot.turn ? { ...snapshot.turn.state, writtenAt: st.mtimeMs } : null;
+  // Keep only digests, offsets and turn state; refresh recency on every poll.
+  cache.delete(file);
+  if (cache.size >= MAX_CACHE) cache.delete(cache.keys().next().value);
+  const { digest, completeSize, completeTurn, turn } = snapshot;
+  cache.set(file, { digest, completeSize, completeTurn, turn,
+    size: st.size, dev: st.dev, ino: st.ino, mtime: st.mtimeMs, state });
   return state;
 }
 

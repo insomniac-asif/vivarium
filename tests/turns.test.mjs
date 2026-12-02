@@ -29,6 +29,8 @@ function fixture({ pathModule = path, home = '/offline-home', fileIds = true, pr
   const files = new Map();
   const reads = [];
   const hashes = [];
+  const parses = [];
+  const caches = [];
   let clock = epoch;
   let inode = 0;
   let failRead = 0;
@@ -59,6 +61,10 @@ function fixture({ pathModule = path, home = '/offline-home', fileIds = true, pr
   const module = { exports: {} };
   vm.runInNewContext(source, {
     module, Buffer,
+    Map: class extends Map {
+      constructor(...args) { super(...args); caches.push(this); }
+    },
+    JSON: { parse(text) { parses.push(Buffer.byteLength(text)); return JSON.parse(text); } },
     require(name) {
       if (name === 'fs') return fs;
       if (name === 'crypto') return {
@@ -76,7 +82,8 @@ function fixture({ pathModule = path, home = '/offline-home', fileIds = true, pr
   }, { filename: 'overlay/turns.js' });
   const { turnState, transcriptPath } = module.exports;
   return {
-    turnState, transcriptPath, reads, hashes,
+    turnState, transcriptPath, reads, hashes, parses,
+    cachedEntries() { return caches.reduce((total, entries) => total + entries.size, 0); },
     write(sessionId, records, project = cwd, mtimeMs = clock + 1, ctimeMs = ++clock) {
       const text = typeof records === 'string' ? records
         : records.map(record => JSON.stringify(record)).join('\n') + '\n';
@@ -101,7 +108,7 @@ function expectState(actual, seconds, inFlight, interrupted = false) {
   });
 }
 
-test('normal turn progression and unchanged polls reuse parsed state after reading the tail', () => {
+test('normal turn progression and unchanged polls reuse parsed state after validating bytes', () => {
   const f = fixture();
   const records = [assistant(1, 'tool_use')];
   const writtenAt = f.write('normal', records);
@@ -117,23 +124,27 @@ test('normal turn progression and unchanged polls reuse parsed state after readi
   }
 });
 
-test('unchanged large transcripts read at most 64 KiB and avoid hashing history per poll', () => {
+test('unchanged large transcripts validate once in bounded chunks without reparsing history', () => {
   const f = fixture({ preciseTimes: true });
   for (const [session, padding] of [
     ['many-records', (JSON.stringify({ type: 'progress', padding: 'x'.repeat(100) }) + '\n').repeat(8000)],
     ['oversized-record', JSON.stringify({ type: 'progress', padding: 'x'.repeat(64 * 1024 * 1024) }) + '\n'],
   ]) {
-    f.write(session, JSON.stringify(assistant(20, 'tool_use')) + '\n' + padding
-      + JSON.stringify(assistant(10, 'end_turn')) + '\n');
+    const text = JSON.stringify(assistant(20, 'tool_use')) + '\n' + padding
+      + JSON.stringify(assistant(10, 'end_turn')) + '\n';
+    f.write(session, text);
     const state = f.turnState(session, cwd);
     expectState(state, 20, true);
     for (let poll = 0; poll < 3; poll++) {
       const reads = f.reads.length;
       const hashes = f.hashes.length;
+      const parses = f.parses.length;
       assert.equal(f.turnState(session, cwd), state);
       const bytes = f.reads.slice(reads).reduce((total, read) => total + read.length, 0);
-      assert.ok(bytes > 0 && bytes <= 64 * 1024, `unchanged ${session} read ${bytes} bytes`);
-      assert.equal(f.hashes.slice(hashes).reduce((total, length) => total + length, 0), 0);
+      assert.equal(bytes, Buffer.byteLength(text));
+      assert.ok(f.reads.slice(reads).every(read => read.length <= 64 * 1024));
+      assert.equal(f.hashes.slice(hashes).reduce((total, length) => total + length, 0), bytes);
+      assert.equal(f.parses.length, parses);
     }
   }
 });
@@ -155,14 +166,89 @@ test('a precise change-time update invalidates an unchanged tail and preserved m
   const rewritten = f.turnState('precise-reset', cwd);
   expectState(rewritten, 10, false);
   assert.equal(rewritten.writtenAt, original.writtenAt);
-  // A metadata-only change must refresh the token after validating the bytes.
+  // A metadata-only change still reuses parsed state after validating the bytes.
   statOverrides.ctimeNs += 100n;
   assert.equal(f.turnState('precise-reset', cwd), rewritten);
   const reads = f.reads.length;
   const hashes = f.hashes.length;
   assert.equal(f.turnState('precise-reset', cwd), rewritten);
-  assert.equal(f.reads.slice(reads).reduce((total, read) => total + read.length, 0), 64 * 1024);
-  assert.equal(f.hashes.length, hashes);
+  const bytes = Buffer.byteLength(replacement + suffix);
+  assert.equal(f.reads.slice(reads).reduce((total, read) => total + read.length, 0), bytes);
+  assert.equal(f.hashes.slice(hashes).reduce((total, length) => total + length, 0), bytes);
+});
+
+test('a matching precise change time cannot hide a same-size prefix reset', () => {
+  for (const [newReason, oldReason, inFlight] of [
+    ['tool_use', 'end_turn', true], ['end_turn', 'tool_use', false],
+  ]) {
+    const options = { preciseTimes: true };
+    const f = fixture(options);
+    const suffix = (JSON.stringify({ type: 'progress', padding: 'x'.repeat(100) }) + '\n').repeat(800)
+      + JSON.stringify(assistant(10, oldReason)) + '\n';
+    const first = JSON.stringify(assistant(20, newReason)) + '\n' + suffix;
+    const replacement = JSON.stringify(assistant(5, newReason)) + '\n' + suffix;
+    assert.equal(Buffer.byteLength(first), Buffer.byteLength(replacement));
+    assert.equal(first.slice(-64 * 1024), replacement.slice(-64 * 1024));
+    f.write('precise-prefix-reset', first, cwd, epoch, epoch);
+    const original = f.turnState('precise-prefix-reset', cwd);
+    expectState(original, 20, inFlight);
+    assert.equal(f.turnState('precise-prefix-reset', cwd), original);
+    // Even nanosecond metadata is only a hint: preserve all stat fields.
+    f.write('precise-prefix-reset', replacement, cwd, epoch, epoch);
+    const cold = fixture(options);
+    cold.write('precise-prefix-reset', replacement, cwd, epoch, epoch);
+    const authoritative = cold.turnState('precise-prefix-reset', cwd);
+    expectState(authoritative, 10, !inFlight);
+    const rewritten = f.turnState('precise-prefix-reset', cwd);
+    assert.deepEqual({ ...rewritten }, { ...authoritative });
+    expectState(original, 20, inFlight);
+  }
+});
+
+test('small appends validate history without reparsing its records', t => {
+  const f = fixture({ preciseTimes: true });
+  const progress = JSON.stringify({ type: 'progress', padding: 'x'.repeat(100) }) + '\n';
+  let text = JSON.stringify(assistant(20, 'tool_use')) + '\n'
+    + progress.repeat(Math.ceil(64 * 1024 * 1024 / Buffer.byteLength(progress)));
+  f.write('active-large', text);
+  expectState(f.turnState('active-large', cwd), 20, true);
+  for (const [seconds, reason, expected, inFlight] of [
+    [10, 'end_turn', 20, true], [30, 'end_turn', 30, false],
+  ]) {
+    const parses = f.parses.length;
+    const reads = f.reads.length;
+    const hashes = f.hashes.length;
+    text += JSON.stringify(assistant(seconds, reason)) + '\n';
+    f.write('active-large', text);
+    const started = performance.now();
+    expectState(f.turnState('active-large', cwd), expected, inFlight);
+    const elapsed = performance.now() - started;
+    const parsed = f.parses.length - parses;
+    const readBytes = f.reads.slice(reads).reduce((bytes, read) => bytes + read.length, 0);
+    const hashedBytes = f.hashes.slice(hashes).reduce((bytes, length) => bytes + length, 0);
+    assert.ok(parsed <= 2, `append parsed ${parsed} records`);
+    assert.ok(readBytes <= Buffer.byteLength(text) + 64 * 1024);
+    assert.ok(hashedBytes <= Buffer.byteLength(text));
+    t.diagnostic(`64 MiB in-memory append: ${parsed} parsed records; ${readBytes} read bytes; ${hashedBytes} hashed bytes; ${elapsed.toFixed(2)} ms`);
+  }
+});
+
+test('the transcript cache evicts old sessions while retaining recently polled sessions', () => {
+  const f = fixture({ preciseTimes: true });
+  f.write('hot', [assistant(20, 'tool_use')]);
+  const hot = f.turnState('hot', cwd);
+  for (let session = 0; session < 512; session++) {
+    f.write('ended-' + session, [assistant(10, 'end_turn')]);
+    expectState(f.turnState('ended-' + session, cwd), 10, false);
+    assert.equal(f.turnState('hot', cwd), hot);
+  }
+  assert.ok(f.cachedEntries() <= 128, `retained ${f.cachedEntries()} sessions`);
+  const parses = f.parses.length;
+  expectState(f.turnState('ended-0', cwd), 10, false);
+  assert.ok(f.parses.length > parses, 'an evicted session must rebuild from its transcript');
+  const cachedParses = f.parses.length;
+  assert.equal(f.turnState('hot', cwd), hot);
+  assert.equal(f.parses.length, cachedParses);
 });
 
 test('coarse change times or missing identity require full prefix validation', () => {
@@ -802,6 +888,26 @@ test('a partial last line is ignored until complete, including interruption reco
   }
 });
 
+test('append scans restore the state before a formerly valid unterminated record', () => {
+  const f = fixture();
+  for (const record of [
+    { ...assistant(1, 'tool_use'), timestamp: undefined },
+    { ...interruption(1), timestamp: undefined },
+  ]) {
+    const text = JSON.stringify(assistant(90, 'end_turn')) + '\n' + JSON.stringify(record);
+    f.write('unterminated', text);
+    expectState(f.turnState('unterminated', cwd), null, record.type === 'assistant', record.type === 'user');
+    // Appending to a valid JSON value can make that entire record invalid.
+    f.write('unterminated', text + '!\n' + JSON.stringify(assistant(10, 'tool_use')) + '\n');
+    expectState(f.turnState('unterminated', cwd), 90, false);
+    // Completing its line instead must preserve the undated ordering boundary.
+    f.write('unterminated', text);
+    f.turnState('unterminated', cwd);
+    f.write('unterminated', text + '\n' + JSON.stringify(assistant(10, 'tool_use')) + '\n');
+    expectState(f.turnState('unterminated', cwd), 10, true);
+  }
+});
+
 for (const [newReason, oldReason, inFlight] of [
   ['tool_use', 'end_turn', true],
   ['end_turn', 'tool_use', false],
@@ -852,7 +958,7 @@ for (const [newReason, oldReason, inFlight] of [
         const state = f.turnState('tail', cwd);
         expectState(state, 20, inFlight);
         assert.equal(f.reads[0].length, 64 * 1024);
-        assert.equal(f.reads[0].position, Buffer.byteLength(text) - 64 * 1024);
+        assert.equal(f.reads[0].position, 0);
         assert.ok(f.reads.every(read => read.length <= 64 * 1024));
         assert.ok(f.reads.some(read => read.position === 0));
         assert.equal(f.turnState('tail', cwd), state);
@@ -906,20 +1012,20 @@ test('failed history recovery returns unknown and retries cold without retaining
       + (JSON.stringify({ type: 'progress', padding: 'x'.repeat(100) }) + '\n').repeat(800)
       + JSON.stringify(assistant(10, 'end_turn')) + '\n';
     f.write('history-read-error', text);
-    // The two tail reads succeed; recovery then fails in earlier history.
-    f.failNextRead(2);
+    // The first chunk succeeds; reading the remaining history fails.
+    f.failNextRead(1);
     assert.equal(f.turnState('history-read-error', cwd), null);
     expectState(f.turnState('history-read-error', cwd), 20, true);
   }
 });
 
-test('a failed boundary expansion clears cached state and retries unchanged bytes', () => {
+test('a failed history validation clears cached state and retries unchanged bytes', () => {
   const f = fixture();
   const text = JSON.stringify(assistant(20, 'tool_use', { padding: 'x'.repeat(200 * 1024) }))
     + '\n' + JSON.stringify(assistant(10, 'end_turn')) + '\n';
   f.write('boundary-read-error', text);
   expectState(f.turnState('boundary-read-error', cwd), 20, true);
-  f.failNextRead(1); // the initial tail succeeds; the first backward chunk fails
+  f.failNextRead(1); // the first history chunk succeeds; the next chunk fails
   assert.equal(f.turnState('boundary-read-error', cwd), null);
   expectState(f.turnState('boundary-read-error', cwd), 20, true);
 });
