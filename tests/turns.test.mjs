@@ -547,6 +547,43 @@ for (const [newReason, oldReason, inFlight] of [
   ['tool_use', 'end_turn', true],
   ['end_turn', 'tool_use', false],
 ]) {
+  test('a growing prefix rewrite clears an out-of-tail ' + newReason + ' high-water mark', () => {
+    const first = JSON.stringify(assistant(20, newReason)) + '\n';
+    const replacement = JSON.stringify(assistant(5, newReason)) + '\n';
+    assert.equal(Buffer.byteLength(first), Buffer.byteLength(replacement));
+    for (const padding of [
+      JSON.stringify({ type: 'progress', padding: 'x'.repeat(200 * 1024) }) + '\n',
+      (JSON.stringify({ type: 'progress', padding: 'x'.repeat(100) }) + '\n').repeat(1600),
+    ]) {
+      const suffix = padding + JSON.stringify(assistant(10, oldReason)) + '\n';
+      assert.ok(Buffer.byteLength(suffix) > 64 * 1024);
+      for (const fileIds of [true, false]) {
+        const f = fixture({ fileIds });
+        // Retain identity and timestamps; the prefix edit also preserves offsets.
+        f.write('growing-prefix', first + suffix, cwd, epoch, epoch);
+        const original = f.turnState('growing-prefix', cwd);
+        expectState(original, 20, inFlight);
+        assert.equal(f.turnState('growing-prefix', cwd), original);
+        const late = JSON.stringify(assistant(7, newReason)) + '\n';
+        const rewritten = replacement + suffix + late;
+        const cold = fixture({ fileIds });
+        cold.write('growing-prefix', rewritten, cwd, epoch, epoch);
+        expectState(cold.turnState('growing-prefix', cwd), 10, !inFlight);
+        f.write('growing-prefix', rewritten, cwd, epoch, epoch);
+        const state = f.turnState('growing-prefix', cwd);
+        expectState(state, 10, !inFlight);
+        assert.equal(state.writtenAt, epoch);
+        assert.equal(f.turnState('growing-prefix', cwd), state);
+        // A real append must retain the replacement's ordering, then advance.
+        f.write('growing-prefix', rewritten + late, cwd, epoch, epoch);
+        expectState(f.turnState('growing-prefix', cwd), 10, !inFlight);
+        f.write('growing-prefix', rewritten + late
+          + JSON.stringify(assistant(15, newReason)) + '\n', cwd, epoch, epoch);
+        expectState(f.turnState('growing-prefix', cwd), 15, inFlight);
+      }
+    }
+  });
+
   test('a same-size prefix rewrite clears an out-of-tail ' + newReason + ' high-water mark', () => {
     const f = fixture();
     const first = JSON.stringify(assistant(20, newReason)) + '\n';
@@ -661,8 +698,8 @@ for (const [newReason, oldReason, inFlight] of [
         expectState(state, 20, inFlight);
         assert.equal(state.writtenAt, writtenAt);
         assert.ok(f.reads.every(read => read.length <= 64 * 1024));
-        // A verified append need not reread the beginning of the old history.
-        if (cached) assert.ok(f.reads.slice(reads).every(read => read.position > 0));
+        // Growth must rebuild from the current prefix, which may have changed.
+        assert.ok(f.reads.slice(reads).some(read => read.position === 0));
         assert.equal(f.turnState('gap', cwd), state);
         text += JSON.stringify(assistant(30, oldReason)) + '\n';
         f.write('gap', text);
@@ -737,8 +774,8 @@ test('failed history recovery returns unknown and retries cold without retaining
       + (JSON.stringify({ type: 'progress', padding: 'x'.repeat(100) }) + '\n').repeat(800)
       + JSON.stringify(assistant(10, 'end_turn')) + '\n';
     f.write('history-read-error', text);
-    // The two tail reads (and, on append, the old snapshot check) succeed.
-    f.failNextRead(cached ? 3 : 2);
+    // The two tail reads succeed; recovery then fails in earlier history.
+    f.failNextRead(2);
     assert.equal(f.turnState('history-read-error', cwd), null);
     expectState(f.turnState('history-read-error', cwd), 20, true);
   }

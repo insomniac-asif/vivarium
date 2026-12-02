@@ -8,8 +8,8 @@
 // The transcript is written as the turn happens and is always there. The newest
 // assistant record on the main chain carries a stop_reason: a finished turn
 // says end_turn (or stop_sequence / max_tokens / refusal), while a turn still
-// running says tool_use or nothing at all. Cached polls need only the tail;
-// cold reads also recover earlier records to establish timestamp ordering.
+// running says tool_use or nothing at all. Unchanged polls need only the tail;
+// changed files recover all records to establish current timestamp ordering.
 const fs = require('fs');
 const path = require('path');
 const os = require('os');
@@ -18,7 +18,7 @@ const PROJECTS = path.join(os.homedir(), '.claude', 'projects');
 const DONE = new Set(['end_turn', 'stop_sequence', 'max_tokens', 'refusal']);
 const TAIL = 64 * 1024;
 
-const cache = new Map();   // transcript path -> tail, file identity and turn high-water mark
+const cache = new Map();   // transcript path -> tail, file identity and turn state
 
 // Claude Code names a project directory after the working directory with every
 // character that is not a letter or digit replaced by a dash.
@@ -35,8 +35,8 @@ function readTail(file, size, from = size) {
   const fd = fs.openSync(file, 'r');
   try {
     if (fs.readSync(fd, buf, 0, len, start) !== len) throw new Error('short transcript read');
-    // Recover complete records through `from` before decoding UTF-8. A cold
-    // read starts at zero; an append must include every unobserved record.
+    // Recover complete records through `from` before decoding UTF-8. Scanning
+    // from zero includes all history, even across long bookkeeping gaps.
     // Stopping at the first boundary can hide newer turns behind bookkeeping.
     while (start > 0) {
       const length = Math.min(start, TAIL);
@@ -52,10 +52,10 @@ function readTail(file, size, from = size) {
   return chunks.length === 1 ? buf : Buffer.concat(chunks.reverse());
 }
 
-function scan(text, previous = null) {
+function scan(text) {
   const lines = text.split('\n');
-  let state = previous && previous.state;
-  let datedState = previous && previous.dated;
+  let state;
+  let datedState;
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i].trim();
     if (!line || line[0] !== '{') continue;
@@ -75,8 +75,8 @@ function scan(text, previous = null) {
     if (!isAssistant && !interrupted) continue;
     const timestamp = Date.parse(o.timestamp);
     const dated = Number.isFinite(timestamp);
-    // Keep the dated high-water mark across verified appends, even when its
-    // record has left the tail. Undated turns reset the dated run; equal
+    // Keep the dated high-water mark across the current transcript's records.
+    // Undated turns reset the dated run; equal
     // timestamps retain append order. Track datedness separately from zero.
     if (dated && datedState && state.finishedAt > timestamp) continue;
     const reason = isAssistant ? o.message.stop_reason : null;
@@ -88,13 +88,12 @@ function scan(text, previous = null) {
     };
     datedState = dated;
   }
-  return { state, dated: datedState };
+  return state;
 }
 
 // { finishedAt, inFlight } or null when it cannot be told. Each poll reads a
-// 64KB tail extended to its first record boundary, also verifying the previous
-// tail on growth. Cold/replaced files scan all history; appends scan through
-// the previous size so a polling gap cannot drop an unobserved newer turn.
+// 64KB tail extended to its first record boundary. Changed files scan all
+// history: growth with a matching old tail cannot prove an unchanged prefix.
 function turnState(sessionId, cwd) {
   const file = transcriptPath(sessionId, cwd);
   if (!file) return null;
@@ -110,17 +109,15 @@ function turnState(sessionId, cwd) {
   if (unchanged && hit.mtime === st.mtimeMs) return hit.state;
   let turn;
   try {
-    // Growth alone can also be a rewrite. Compare the previous tail at its
-    // original byte offset, even when the new tail no longer overlaps it.
-    const appended = sameFile && st.size > hit.size && readTail(file, hit.size).equals(hit.tail);
-    const from = appended ? hit.size : 0;
-    const records = st.size - tail.length > from ? readTail(file, st.size, from) : tail;
-    turn = scan(records.toString('utf8'), appended ? hit.turn : null);
+    // Never seed from cached history: a growing rewrite can preserve the
+    // entire old tail while removing the event that supplied its turn state.
+    const records = tail.length < st.size ? readTail(file, st.size, 0) : tail;
+    turn = scan(records.toString('utf8'));
   } catch { cache.delete(file); return null; }
   // when the file last grew: a session that has written since it asked for
   // something has moved on from asking
-  const state = turn.state ? { ...turn.state, writtenAt: st.mtimeMs } : null;
-  cache.set(file, { tail, size: st.size, dev: st.dev, ino: st.ino, mtime: st.mtimeMs, turn, state });
+  const state = turn ? { ...turn, writtenAt: st.mtimeMs } : null;
+  cache.set(file, { tail, size: st.size, dev: st.dev, ino: st.ino, mtime: st.mtimeMs, state });
   return state;
 }
 
