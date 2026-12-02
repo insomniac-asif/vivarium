@@ -6,6 +6,7 @@ and prints one ANSI-colored line. Never crashes: any failure degrades to a
 minimal line so the statusline never goes blank.
 """
 import json
+import math
 import os
 import sys
 import time
@@ -56,7 +57,7 @@ def find_number(obj, keys):
         return None
     for k in keys:
         v = obj.get(k)
-        if isinstance(v, (int, float)):
+        if isinstance(v, int) or (isinstance(v, float) and math.isfinite(v)):
             return v
     for v in obj.values():
         if isinstance(v, dict):
@@ -76,7 +77,14 @@ def context_pct(data):
     total = find_number(data, ["context_window", "context_window_size"])
     if used is not None:
         window = total if total and total > 1000 else CONTEXT_WINDOW
-        return min(99, int(100 * used / window))
+        if used <= 0:
+            return 0
+        if used >= window:
+            return 99
+        # Use integer ratios to avoid overflow and rounding the window early.
+        numerator, denominator = used.as_integer_ratio()
+        window_numerator, window_denominator = window.as_integer_ratio()
+        return min(99, int(100 * numerator * window_denominator / (denominator * window_numerator)))
     tp = data.get("transcript_path")
     if tp:
         try:
