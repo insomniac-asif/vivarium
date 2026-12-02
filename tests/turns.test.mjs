@@ -154,8 +154,8 @@ test('late events cannot regress an observed turn after it leaves the recent tai
     const state = f.turnState('long-session', cwd);
     expectState(state, 20, inFlight);
     assert.equal(state.writtenAt, writtenAt);
-    // Reconstructing boundary records in both snapshots may exceed 128 KiB;
-    // each read stays bounded and neither snapshot range is read twice.
+    // Recovery and snapshot validation may exceed 128 KiB; each read stays
+    // bounded and the total stays within twice the current transcript size.
     const pollReads = f.reads.slice(reads);
     assert.ok(pollReads.every(read => read.length <= 64 * 1024));
     assert.ok(pollReads.reduce((bytes, read) => bytes + read.length, 0) <= 2 * Buffer.byteLength(text));
@@ -189,13 +189,17 @@ test('retained turn high-water marks are isolated and reset on rewritten or trun
   // A growing rewrite with changed bytes at the old tail offset is not an append,
   // even when file IDs are unavailable and mtime/ctime are reused.
   f.write('retained-b', second + padding.replaceAll('x', 'y') + late + late, cwd, epoch, epoch);
+  expectState(f.turnState('retained-b', cwd), 10, false);
+  // Rebuild from the replacement's history, rather than the cached high-water mark.
+  const rewritten = JSON.stringify(assistant(0, 'end_turn')) + '\n';
+  f.write('retained-b', rewritten + padding.replaceAll('x', 'z') + late + late + late, cwd, epoch, epoch);
   expectState(f.turnState('retained-b', cwd), 1, true);
   expectState(f.turnState('retained-a', cwd), 20, true);
   f.write('retained-a', late);
   expectState(f.turnState('retained-a', cwd), 1, true);
 });
 
-test('a new file identity resets retained ordering even when the previous bytes match', () => {
+test('a new file identity rebuilds ordering from all replacement records', () => {
   const f = fixture();
   const first = JSON.stringify(assistant(20, 'tool_use')) + '\n';
   const padding = JSON.stringify({ type: 'progress', padding: 'x'.repeat(70 * 1024) }) + '\n';
@@ -205,6 +209,11 @@ test('a new file identity resets retained ordering even when the previous bytes 
   expectState(f.turnState('retained-replacement', cwd), 20, true);
   f.remove('retained-replacement');
   f.write('retained-replacement', first + padding + JSON.stringify(assistant(1, 'end_turn')) + '\n', cwd, epoch, epoch);
+  expectState(f.turnState('retained-replacement', cwd), 20, true);
+  f.remove('retained-replacement');
+  // The old turn is gone, while the previously cached bookkeeping tail matches.
+  const replacement = JSON.stringify(assistant(0, 'tool_use')) + '\n';
+  f.write('retained-replacement', replacement + padding + JSON.stringify(assistant(1, 'end_turn')) + '\n', cwd, epoch, epoch);
   expectState(f.turnState('retained-replacement', cwd), 1, false);
 });
 
@@ -594,10 +603,44 @@ for (const [newReason, oldReason, inFlight] of [
   ['tool_use', 'end_turn', true],
   ['end_turn', 'tool_use', false],
 ]) {
+  test('non-turn gaps cannot hide a newer ' + newReason + ' event on a cold read or append', () => {
+    const progress = padding => JSON.stringify({ type: 'progress', padding }) + '\n';
+    for (const gap of [
+      progress('x'.repeat(200 * 1024)),
+      progress('x'.repeat(100)).repeat(800),
+    ]) {
+      assert.ok(Buffer.byteLength(gap) > 64 * 1024);
+      for (const cached of [false, true]) {
+        const f = fixture();
+        let text = (cached ? progress('p'.repeat(100)).repeat(1600) : '')
+          + JSON.stringify(assistant(5, oldReason)) + '\n';
+        if (cached) {
+          f.write('gap', text);
+          expectState(f.turnState('gap', cwd), 5, !inFlight);
+        }
+        // The newer event has never been observed, even in the cached case.
+        text += JSON.stringify(assistant(20, newReason)) + '\n' + gap
+          + JSON.stringify(assistant(10, oldReason)) + '\n';
+        const reads = f.reads.length;
+        const writtenAt = f.write('gap', text);
+        const state = f.turnState('gap', cwd);
+        expectState(state, 20, inFlight);
+        assert.equal(state.writtenAt, writtenAt);
+        assert.ok(f.reads.every(read => read.length <= 64 * 1024));
+        // A verified append need not reread the beginning of the old history.
+        if (cached) assert.ok(f.reads.slice(reads).every(read => read.position > 0));
+        assert.equal(f.turnState('gap', cwd), state);
+        text += JSON.stringify(assistant(30, oldReason)) + '\n';
+        f.write('gap', text);
+        expectState(f.turnState('gap', cwd), 30, !inFlight);
+      }
+    }
+  });
+
   test('an oversized boundary record keeps its newer ' + newReason + ' state on a cold read', () => {
     for (const padding of ['x'.repeat(70 * 1024), '\u00e9'.repeat(100 * 1024)]) {
-      // Include an earlier record so expansion must stop at its newline,
-      // rather than treating the oversized record as the whole transcript.
+      // Include earlier bookkeeping so a cold read must recover history beyond
+      // the oversized boundary record as well as preserve its UTF-8 bytes.
       for (const prefix of ['', JSON.stringify({ type: 'progress', padding: 'p'.repeat(70 * 1024) }) + '\r\n']) {
         const f = fixture();
         const text = prefix + '  ' + JSON.stringify(assistant(20, newReason, { padding }))
@@ -608,7 +651,7 @@ for (const [newReason, oldReason, inFlight] of [
         assert.equal(f.reads[0].length, 64 * 1024);
         assert.equal(f.reads[0].position, Buffer.byteLength(text) - 64 * 1024);
         assert.ok(f.reads.every(read => read.length <= 64 * 1024));
-        if (prefix) assert.ok(f.reads.every(read => read.position > 0));
+        assert.ok(f.reads.some(read => read.position === 0));
         assert.equal(f.turnState('tail', cwd), state);
       }
     }
@@ -630,6 +673,42 @@ for (const [newReason, oldReason, inFlight] of [
     expectState(f.turnState('tail-append', cwd), 30, !inFlight);
   });
 }
+
+test('an unobserved undated boundary beyond the tail resets cached timestamp ordering', () => {
+  for (const cached of [false, true]) {
+    const f = fixture();
+    let text = JSON.stringify(assistant(90, 'end_turn')) + '\n';
+    if (cached) {
+      f.write('gap-boundary', text);
+      expectState(f.turnState('gap-boundary', cwd), 90, false);
+    }
+    text += JSON.stringify({ ...interruption(1), timestamp: undefined }) + '\n'
+      + JSON.stringify(assistant(20, 'tool_use')) + '\n'
+      + (JSON.stringify({ type: 'progress', padding: 'x'.repeat(100) }) + '\n').repeat(800)
+      + JSON.stringify(assistant(10, 'end_turn')) + '\n';
+    f.write('gap-boundary', text);
+    expectState(f.turnState('gap-boundary', cwd), 20, true);
+  }
+});
+
+test('failed history recovery returns unknown and retries cold without retaining an older turn', () => {
+  for (const cached of [false, true]) {
+    const f = fixture();
+    let text = JSON.stringify(assistant(5, 'end_turn')) + '\n';
+    if (cached) {
+      f.write('history-read-error', text);
+      expectState(f.turnState('history-read-error', cwd), 5, false);
+    }
+    text += JSON.stringify(assistant(20, 'tool_use')) + '\n'
+      + (JSON.stringify({ type: 'progress', padding: 'x'.repeat(100) }) + '\n').repeat(800)
+      + JSON.stringify(assistant(10, 'end_turn')) + '\n';
+    f.write('history-read-error', text);
+    // The two tail reads (and, on append, the old snapshot check) succeed.
+    f.failNextRead(cached ? 3 : 2);
+    assert.equal(f.turnState('history-read-error', cwd), null);
+    expectState(f.turnState('history-read-error', cwd), 20, true);
+  }
+});
 
 test('a failed boundary expansion clears cached state and retries unchanged bytes', () => {
   const f = fixture();

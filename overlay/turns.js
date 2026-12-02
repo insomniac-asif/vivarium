@@ -8,7 +8,8 @@
 // The transcript is written as the turn happens and is always there. The newest
 // assistant record on the main chain carries a stop_reason: a finished turn
 // says end_turn (or stop_sequence / max_tokens / refusal), while a turn still
-// running says tool_use or nothing at all. Only the tail is ever read.
+// running says tool_use or nothing at all. Cached polls need only the tail;
+// cold reads also recover earlier records to establish timestamp ordering.
 const fs = require('fs');
 const path = require('path');
 const os = require('os');
@@ -26,7 +27,7 @@ function transcriptPath(sessionId, cwd) {
   return path.join(PROJECTS, String(cwd).replace(/[^A-Za-z0-9]/g, '-'), sessionId + '.jsonl');
 }
 
-function readTail(file, size) {
+function readTail(file, size, from = size) {
   const len = Math.min(size, TAIL);
   const buf = Buffer.alloc(len);
   const chunks = [buf];
@@ -34,14 +35,16 @@ function readTail(file, size) {
   const fd = fs.openSync(file, 'r');
   try {
     if (fs.readSync(fd, buf, 0, len, start) !== len) throw new Error('short transcript read');
-    // Recover the record crossing the tail boundary before decoding UTF-8.
-    // Otherwise an oversized newer turn can be lost to a later older event.
+    // Recover complete records through `from` before decoding UTF-8. A cold
+    // read starts at zero; an append must include every unobserved record.
+    // Stopping at the first boundary can hide newer turns behind bookkeeping.
     while (start > 0) {
       const length = Math.min(start, TAIL);
       const prefix = Buffer.alloc(length);
       start -= length;
       if (fs.readSync(fd, prefix, 0, length, start) !== length) throw new Error('short transcript read');
-      const boundary = prefix.lastIndexOf(10); // newline byte
+      const boundary = from > start
+        ? prefix.lastIndexOf(10, Math.min(length - 1, from - start - 1)) : -1;
       chunks.push(boundary < 0 ? prefix : prefix.subarray(boundary + 1));
       if (boundary >= 0) break;
     }
@@ -90,7 +93,8 @@ function scan(text, previous = null) {
 
 // { finishedAt, inFlight } or null when it cannot be told. Each poll reads a
 // 64KB tail extended to its first record boundary, also verifying the previous
-// tail on growth. Oversized records can require multiple 64KB reads.
+// tail on growth. Cold/replaced files scan all history; appends scan through
+// the previous size so a polling gap cannot drop an unobserved newer turn.
 function turnState(sessionId, cwd) {
   const file = transcriptPath(sessionId, cwd);
   if (!file) return null;
@@ -107,7 +111,13 @@ function turnState(sessionId, cwd) {
     // Growth alone can also be a rewrite. Compare the previous tail at its
     // original byte offset, even when the new tail no longer overlaps it.
     const appended = sameFile && st.size > hit.size && readTail(file, hit.size).equals(hit.tail);
-    turn = unchanged ? hit.turn : scan(tail.toString('utf8'), appended ? hit.turn : null);
+    if (unchanged) {
+      turn = hit.turn;
+    } else {
+      const from = appended ? hit.size : 0;
+      const records = st.size - tail.length > from ? readTail(file, st.size, from) : tail;
+      turn = scan(records.toString('utf8'), appended ? hit.turn : null);
+    }
   } catch { cache.delete(file); return null; }
   // when the file last grew: a session that has written since it asked for
   // something has moved on from asking
