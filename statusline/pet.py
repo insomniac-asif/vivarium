@@ -81,12 +81,10 @@ def context_pct(data):
             return 0
         if used >= window:
             return 99
-        if isinstance(window, int):
-            # Keep arbitrary-size integers out of float conversions.
-            numerator, denominator = used.as_integer_ratio()
-            return min(99, int(100 * numerator / (denominator * window)))
-        # Scale the window instead of overflowing a large finite token count.
-        return min(99, int(used / (window / 100)))
+        # Use integer ratios to avoid overflow and rounding the window early.
+        numerator, denominator = used.as_integer_ratio()
+        window_numerator, window_denominator = window.as_integer_ratio()
+        return min(99, int(100 * numerator * window_denominator / (denominator * window_numerator)))
     tp = data.get("transcript_path")
     if tp:
         try:

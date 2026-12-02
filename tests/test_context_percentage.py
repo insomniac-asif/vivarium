@@ -56,6 +56,8 @@ def test_token_percentage_is_bounded(used, expected):
         pytest.param(58000.0, 200000, 29, id="float-integer-boundary"),
         pytest.param(58000, 200000.0, 29, id="integer-float-boundary"),
         pytest.param(58000.0, 200000.0, 29, id="float-float-boundary"),
+        pytest.param(603, 1005.0, 60, id="integer-float-sixty-percent"),
+        pytest.param(603.0, 1005.0, 60, id="float-float-sixty-percent"),
     ],
 )
 def test_finite_json_token_percentages(used, window, expected):
