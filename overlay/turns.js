@@ -137,6 +137,7 @@ function turnState(sessionId, cwd) {
   cache.delete(file); // reinsert successful polls as most recently used
   const sameFile = hit && hit.dev === st.dev && hit.ino === st.ino;
   const unchanged = sameFile && hit.size === st.size && hit.tail.equals(tail);
+  // A changed mtime can reveal a prefix rewrite even with the same size and tail.
   if (unchanged && hit.mtime === st.mtimeMs) {
     cache.set(file, hit);
     return hit.state;
@@ -149,7 +150,7 @@ function turnState(sessionId, cwd) {
     // Replay every appended byte, not just those still visible in the tail.
     // An unfinished last line may change or become oversized; replay it cold
     // so a previously parsed final record cannot leave a stale high-water mark.
-    turn = unchanged ? hit.turn : appended && hit.tail[hit.tail.length - 1] === 10
+    turn = appended && hit.tail[hit.tail.length - 1] === 10
       ? scanFrom(file, st.size, tail, hit.size, hit.turn)
       : scanFrom(file, st.size, tail);
   } catch { cache.delete(file); return null; }

@@ -756,6 +756,55 @@ test('same-size rewrites with preserved mtime invalidate cached state and cached
   assert.equal(f.reads.length, 4);
 });
 
+for (const [previousReason, reason, inFlight] of [
+  ['tool_use', 'end_turn', false],
+  ['end_turn', 'tool_use', true],
+]) {
+  test(`same-size prefix rewrites replay an out-of-tail ${reason} turn when mtime changes`, () => {
+    const f = fixture();
+    const padding = JSON.stringify({ type: 'progress', padding: 'x'.repeat(70 * 1024) }) + '\n';
+    const original = JSON.stringify(assistant(20, previousReason)) + '\n' + padding;
+    const rewritten = JSON.stringify(assistant(1, reason)) + '\n' + padding;
+    assert.equal(Buffer.byteLength(original), Buffer.byteLength(rewritten));
+    assert.deepEqual(Buffer.from(original).subarray(-64 * 1024), Buffer.from(rewritten).subarray(-64 * 1024));
+    f.write('prefix-rewrite', original, cwd, epoch, epoch);
+    expectState(f.turnState('prefix-rewrite', cwd), 20, !inFlight);
+    // write() preserves the inode; only an out-of-tail record and mtime change.
+    const writtenAt = f.write('prefix-rewrite', rewritten, cwd, epoch + 1, epoch + 1);
+    const reads = f.reads.length;
+    const warm = f.turnState('prefix-rewrite', cwd);
+    const cold = fixture();
+    cold.write('prefix-rewrite', rewritten, cwd, writtenAt, epoch + 1);
+    const expected = cold.turnState('prefix-rewrite', cwd);
+    expectState(expected, 1, inFlight);
+    expectState(warm, 1, inFlight);
+    assert.deepEqual({ ...warm }, { ...expected });
+    assert.equal(warm.writtenAt, writtenAt);
+    const replayReads = f.reads.slice(reads);
+    assert.ok(replayReads.every(read => read.length <= 64 * 1024));
+    assert.equal(replayReads.reduce((bytes, read) => bytes + read.length, 0), Buffer.byteLength(rewritten));
+    assert.equal(f.turnState('prefix-rewrite', cwd), warm);
+    assert.equal(f.reads.length, reads + replayReads.length + 1);
+  });
+}
+
+test('same-size prefix rewrites invalidate cached null and turn state when mtime changes', () => {
+  const f = fixture();
+  const valid = JSON.stringify(assistant(1, 'end_turn')) + '\n'
+    + JSON.stringify({ type: 'progress', padding: 'x'.repeat(70 * 1024) }) + '\n';
+  const invalid = valid.replace('{', '!');
+  assert.equal(Buffer.byteLength(valid), Buffer.byteLength(invalid));
+  assert.deepEqual(Buffer.from(valid).subarray(-64 * 1024), Buffer.from(invalid).subarray(-64 * 1024));
+  f.write('null-prefix-rewrite', invalid, cwd, epoch, epoch);
+  assert.equal(f.turnState('null-prefix-rewrite', cwd), null);
+  f.write('null-prefix-rewrite', valid, cwd, epoch + 1, epoch + 1);
+  const state = f.turnState('null-prefix-rewrite', cwd);
+  expectState(state, 1, false);
+  assert.equal(state.writtenAt, epoch + 1);
+  f.write('null-prefix-rewrite', invalid, cwd, epoch + 2, epoch + 2);
+  assert.equal(f.turnState('null-prefix-rewrite', cwd), null);
+});
+
 test('identical or unavailable file identity metadata cannot hide changed tail content', () => {
   for (const statOverrides of [
     { dev: 0, ino: 0, ctimeMs: epoch },
