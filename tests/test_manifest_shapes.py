@@ -90,6 +90,34 @@ def test_non_string_entry_file_records_error():
     assert "manifest entry" in errors[0]
 
 
+@pytest.mark.parametrize("state", [[], {}], ids=["list", "object"])
+def test_non_string_entry_state_records_error(state):
+    entry = {"file": "idle/00.png", "state": state, "row": 0, "col": 0}
+
+    result, errors, warnings = placements({"files": [entry]})
+
+    assert result == []
+    assert warnings == []
+    assert len(errors) == 1
+    assert "manifest entry" in errors[0]
+
+
+@pytest.mark.parametrize(
+    ("coordinate", "value"),
+    [("row", float("inf")), ("col", float("-inf"))],
+)
+def test_overflowing_entry_coordinate_records_error(coordinate, value):
+    entry = {"file": "idle/00.png", "row": 0, "col": 0}
+    entry[coordinate] = value
+
+    result, errors, warnings = placements({"files": [entry]})
+
+    assert result == []
+    assert warnings == []
+    assert len(errors) == 1
+    assert "manifest entry" in errors[0]
+
+
 def test_cell_bounds_and_duplicate_detection_are_preserved():
     result, errors, warnings = placements(
         {

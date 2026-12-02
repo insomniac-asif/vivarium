@@ -96,9 +96,12 @@ def placements_from_manifest(frames_root, manifest_path, errors, warnings):
             rel = entry["file"]
             if not isinstance(rel, str):
                 raise TypeError("file must be a string")
+            state = entry.get("state", "?")
+            if not isinstance(state, str):
+                raise TypeError("state must be a string")
             row, col = int(entry["row"]), int(entry["col"])
-        except (TypeError, KeyError, ValueError):
-            errors.append(f"manifest entry missing/invalid file/row/col: {entry!r}")
+        except (TypeError, KeyError, ValueError, OverflowError):
+            errors.append(f"manifest entry missing/invalid file/state/row/col: {entry!r}")
             continue
         if not (0 <= row < ROWS and 0 <= col < COLUMNS):
             errors.append(f"{rel}: cell ({row},{col}) outside the 8x11 grid")
@@ -107,7 +110,7 @@ def placements_from_manifest(frames_root, manifest_path, errors, warnings):
             errors.append(f"{rel}: cell ({row},{col}) already used by {claimed[row, col]}")
             continue
         claimed[row, col] = rel
-        placements.append((frames_root / rel, row, col, entry.get("state", "?")))
+        placements.append((frames_root / rel, row, col, state))
     return placements
 
 
