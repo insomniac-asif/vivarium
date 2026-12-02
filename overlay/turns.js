@@ -5,10 +5,11 @@
 // arrived is indistinguishable from a turn still running, and a session stuck
 // that way would sit on the pet claiming to work until its process exited.
 //
-// The transcript is written as the turn happens and is always there. The last
+// The transcript is written as the turn happens and is always there. The newest
 // assistant record on the main chain carries a stop_reason: a finished turn
 // says end_turn (or stop_sequence / max_tokens / refusal), while a turn still
-// running says tool_use or nothing at all. Only the tail is ever read.
+// running says tool_use or nothing at all. Unchanged polls need only the tail;
+// changed files recover all records to establish current timestamp ordering.
 const fs = require('fs');
 const path = require('path');
 const os = require('os');
@@ -17,7 +18,7 @@ const PROJECTS = path.join(os.homedir(), '.claude', 'projects');
 const DONE = new Set(['end_turn', 'stop_sequence', 'max_tokens', 'refusal']);
 const TAIL = 64 * 1024;
 
-const cache = new Map();   // session id -> { size, mtime, state }
+const cache = new Map();   // transcript path -> tail, file identity and turn state
 
 // Claude Code names a project directory after the working directory with every
 // character that is not a letter or digit replaced by a dash.
@@ -26,59 +27,97 @@ function transcriptPath(sessionId, cwd) {
   return path.join(PROJECTS, String(cwd).replace(/[^A-Za-z0-9]/g, '-'), sessionId + '.jsonl');
 }
 
-function readTail(file, size) {
+function readTail(file, size, from = size) {
   const len = Math.min(size, TAIL);
   const buf = Buffer.alloc(len);
+  const chunks = [buf];
+  let start = size - len;
   const fd = fs.openSync(file, 'r');
-  try { fs.readSync(fd, buf, 0, len, size - len); } finally { fs.closeSync(fd); }
-  return buf.toString('utf8');
+  try {
+    if (fs.readSync(fd, buf, 0, len, start) !== len) throw new Error('short transcript read');
+    // Recover complete records through `from` before decoding UTF-8. Scanning
+    // from zero includes all history, even across long bookkeeping gaps.
+    // Stopping at the first boundary can hide newer turns behind bookkeeping.
+    while (start > 0) {
+      const length = Math.min(start, TAIL);
+      const prefix = Buffer.alloc(length);
+      start -= length;
+      if (fs.readSync(fd, prefix, 0, length, start) !== length) throw new Error('short transcript read');
+      const boundary = from > start
+        ? prefix.lastIndexOf(10, Math.min(length - 1, from - start - 1)) : -1;
+      chunks.push(boundary < 0 ? prefix : prefix.subarray(boundary + 1));
+      if (boundary >= 0) break;
+    }
+  } finally { fs.closeSync(fd); }
+  return chunks.length === 1 ? buf : Buffer.concat(chunks.reverse());
 }
 
 function scan(text) {
   const lines = text.split('\n');
-  for (let i = lines.length - 1; i >= 0; i--) {
-    const line = lines[i];
-    if (!line || line[0] !== '{') continue;          // also drops the partial first line
-    // a subagent's transcript is interleaved here; it is not the session's turn
-    if (line.indexOf('"isSidechain":true') >= 0) continue;
-    if (line.indexOf('"type":"assistant"') < 0) {
-      // an interrupted turn ends without an assistant record
-      if (line.indexOf('[Request interrupted by user]') < 0) continue;
-      try {
-        const o = JSON.parse(line);
-        // a turn the user cut short, which is not the same as one that finished
-        return { finishedAt: Date.parse(o.timestamp) || 0, inFlight: false, interrupted: true };
-      } catch { continue; }
-    }
+  let state;
+  let datedState;
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i].trim();
+    if (!line || line[0] !== '{') continue;
     let o;
-    try { o = JSON.parse(line); } catch { continue; }
-    if (o.type !== 'assistant' || !o.message) continue;
-    const reason = o.message.stop_reason;
-    return {
-      finishedAt: Date.parse(o.timestamp) || 0,
-      inFlight: !DONE.has(reason),                   // null or tool_use: still going
+    try { o = JSON.parse(line); } catch { continue; } // includes partial lines
+    // Parse fields rather than matching JSON formatting. A subagent's
+    // transcript is interleaved here; it is not the session's turn.
+    if (o.isSidechain === true) continue;
+    const isAssistant = o.type === 'assistant' && o.message &&
+      typeof o.message === 'object' && !Array.isArray(o.message);
+    const content = o.message && o.message.content;
+    const marker = '[Request interrupted by user]';
+    // An interrupted turn ends without an assistant record. Quoted markers
+    // in bookkeeping, metadata or tool results are not user interruptions.
+    const interrupted = o.type === 'user' && (content === marker ||
+      (Array.isArray(content) && content.some(part => part && part.type === 'text' && part.text === marker)));
+    if (!isAssistant && !interrupted) continue;
+    const timestamp = Date.parse(o.timestamp);
+    const dated = Number.isFinite(timestamp);
+    // Keep the dated high-water mark across the current transcript's records.
+    // Undated turns reset the dated run; equal
+    // timestamps retain append order. Track datedness separately from zero.
+    if (dated && datedState && state.finishedAt > timestamp) continue;
+    const reason = isAssistant ? o.message.stop_reason : null;
+    state = {
+      finishedAt: dated ? timestamp : 0,
+      inFlight: isAssistant && !DONE.has(reason),    // null or tool_use: still going
       // ran out of room or refused: the turn ended, but not well
-      interrupted: reason === 'max_tokens' || reason === 'refusal',
+      interrupted: interrupted || reason === 'max_tokens' || reason === 'refusal',
     };
+    datedState = dated;
   }
-  return null;
+  return state;
 }
 
-// { finishedAt, inFlight } or null when it cannot be told. Costs one stat while
-// nothing changes, and one 64KB read when it does.
+// { finishedAt, inFlight } or null when it cannot be told. Each poll reads a
+// 64KB tail extended to its first record boundary. Changed files scan all
+// history: growth with a matching old tail cannot prove an unchanged prefix.
 function turnState(sessionId, cwd) {
   const file = transcriptPath(sessionId, cwd);
   if (!file) return null;
   let st;
-  try { st = fs.statSync(file); } catch { return null; }
-  const hit = cache.get(sessionId);
-  if (hit && hit.size === st.size && hit.mtime === st.mtimeMs) return hit.state;
-  let state = null;
-  try { state = scan(readTail(file, st.size)); } catch {}
+  try { st = fs.statSync(file); } catch { cache.delete(file); return null; }
+  let tail;
+  try { tail = readTail(file, st.size); } catch { cache.delete(file); return null; }
+  const hit = cache.get(file);
+  const sameFile = hit && hit.dev === st.dev && hit.ino === st.ino;
+  const unchanged = sameFile && hit.size === st.size && hit.tail.equals(tail);
+  // A changed mtime can signal a same-size rewrite before the matching tail.
+  // Reuse the cached turn only while the tail and mtime still match.
+  if (unchanged && hit.mtime === st.mtimeMs) return hit.state;
+  let turn;
+  try {
+    // Never seed from cached history: a growing rewrite can preserve the
+    // entire old tail while removing the event that supplied its turn state.
+    const records = tail.length < st.size ? readTail(file, st.size, 0) : tail;
+    turn = scan(records.toString('utf8'));
+  } catch { cache.delete(file); return null; }
   // when the file last grew: a session that has written since it asked for
   // something has moved on from asking
-  if (state) state.writtenAt = st.mtimeMs;
-  cache.set(sessionId, { size: st.size, mtime: st.mtimeMs, state });
+  const state = turn ? { ...turn, writtenAt: st.mtimeMs } : null;
+  cache.set(file, { tail, size: st.size, dev: st.dev, ino: st.ino, mtime: st.mtimeMs, state });
   return state;
 }
 
