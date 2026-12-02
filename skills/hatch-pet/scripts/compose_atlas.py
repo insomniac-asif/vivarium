@@ -175,7 +175,20 @@ def verify(atlas, reference_path, errors):
     if reference.size != atlas.size:
         errors.append(f"verify: reference is {reference.size}, atlas is {atlas.size}")
         return False
-    bbox = ImageChops.difference(atlas, reference).getbbox()
+    bbox = None
+    for channel in ImageChops.difference(atlas, reference).split():
+        channel_bbox = channel.getbbox()
+        if channel_bbox is None:
+            continue
+        if bbox is None:
+            bbox = channel_bbox
+        else:
+            bbox = (
+                min(bbox[0], channel_bbox[0]),
+                min(bbox[1], channel_bbox[1]),
+                max(bbox[2], channel_bbox[2]),
+                max(bbox[3], channel_bbox[3]),
+            )
     if bbox is not None:
         errors.append(f"verify: pixels differ from {reference_path} in bbox {bbox}")
         return False
