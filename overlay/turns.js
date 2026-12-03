@@ -9,7 +9,7 @@
 // assistant record on the main chain carries a stop_reason: a finished turn
 // says end_turn (or stop_sequence / max_tokens / refusal), while a turn still
 // running says tool_use or nothing at all. Unchanged polls only read the tail;
-// changed transcripts reconstruct ordering in bounded chunks.
+// changed transcripts reconstruct ordering in bounded batches across polls.
 const fs = require('fs');
 const path = require('path');
 const os = require('os');
@@ -18,9 +18,11 @@ const PROJECTS = path.join(os.homedir(), '.claude', 'projects');
 const DONE = new Set(['end_turn', 'stop_sequence', 'max_tokens', 'refusal']);
 const TAIL = 64 * 1024;
 const CACHE_LIMIT = 128;
+const REPLAY_BUDGET = 1024 * 1024;
+const RECORD_LIMIT = 256 * 1024;
 
-// Retain at most 8 MiB of tails. Evicted sessions reconstruct their high-water
-// mark from the transcript instead of retaining per-session data indefinitely.
+// Retain at most 8 MiB of tails and 32 MiB of incomplete records. Evicted
+// sessions reconstruct their high-water mark from the transcript.
 const cache = new Map();   // transcript path -> tail, file identity and turn state
 
 // Claude Code names a project directory after the working directory with every
@@ -79,46 +81,53 @@ function scan(text, previous = null) {
   return { state, dated: datedState };
 }
 
-// Replay in bounded reads, retaining only the current JSONL record for parsing.
-// Records may exceed the tail size. Carry bytes across chunk boundaries so
-// JSON and UTF-8 characters are not split.
-function scanFrom(file, size, tail) {
-  if (size === tail.length) return scan(tail.toString('utf8'));
-  let turn = null;
-  let pending = [];
+// Yield after a bounded history batch, resuming only while metadata and the
+// tail still match. Keep records larger than the tail, but fail closed on an
+// excessive record instead of allocating it or silently skipping a turn.
+function scanFrom(file, size, tail, replay = { position: 0, turn: null, pending: [], pendingBytes: 0 }) {
   const consume = chunk => {
     let start = 0;
     while (start < chunk.length) {
       const newline = chunk.indexOf(10, start);
       const end = newline < 0 ? chunk.length : newline;
+      if (replay.pendingBytes + end - start > RECORD_LIMIT) return false;
       // History reads reuse their buffer, so retain copies until the record ends.
-      if (end > start) pending.push(Buffer.from(chunk.subarray(start, end)));
+      if (end > start) {
+        replay.pending.push(Buffer.from(chunk.subarray(start, end)));
+        replay.pendingBytes += end - start;
+      }
       if (newline < 0) break;
-      turn = scan(Buffer.concat(pending).toString('utf8'), turn);
-      pending = [];
+      replay.turn = scan(Buffer.concat(replay.pending).toString('utf8'), replay.turn);
+      replay.pending = [];
+      replay.pendingBytes = 0;
       start = newline + 1;
     }
+    return true;
   };
   const prefix = size - tail.length;
-  if (prefix > 0) {
-    const buf = Buffer.alloc(Math.min(prefix, TAIL));
+  if (replay.position < prefix) {
+    const end = Math.min(prefix, replay.position + REPLAY_BUDGET);
+    const buf = Buffer.alloc(Math.min(end - replay.position, TAIL));
     const fd = fs.openSync(file, 'r');
     try {
-      for (let position = 0; position < prefix;) {
-        const len = Math.min(buf.length, prefix - position);
-        if (fs.readSync(fd, buf, 0, len, position) !== len) throw new Error('short transcript read');
-        consume(buf.subarray(0, len));
-        position += len;
+      while (replay.position < end) {
+        const len = Math.min(buf.length, end - replay.position);
+        if (fs.readSync(fd, buf, 0, len, replay.position) !== len) throw new Error('short transcript read');
+        if (!consume(buf.subarray(0, len))) return { complete: true, turn: null };
+        replay.position += len;
       }
     } finally { fs.closeSync(fd); }
   }
-  consume(tail);
-  return scan(Buffer.concat(pending).toString('utf8'), turn);
+  if (replay.position < prefix) return { complete: false, replay };
+  if (!consume(tail)) return { complete: true, turn: null };
+  return { complete: true, turn: scan(Buffer.concat(replay.pending).toString('utf8'), replay.turn) };
 }
 
 // { finishedAt, inFlight } or null when it cannot be told. Cold or changed files
 // replay from the beginning: a matching old tail cannot prove an intact prefix.
-// Each read is at most 64 KiB, including the tail and transcript history.
+// Each poll reads at most 1 MiB of history plus a 64 KiB tail. Until replay
+// completes, or when a record exceeds 256 KiB, report unknown rather than stale
+// state. Metadata changes restart pending replay, including ctime-only rewrites.
 function turnState(sessionId, cwd) {
   const file = transcriptPath(sessionId, cwd);
   if (!file) return null;
@@ -131,18 +140,20 @@ function turnState(sessionId, cwd) {
   const sameFile = hit && hit.dev === st.dev && hit.ino === st.ino;
   const unchanged = sameFile && hit.size === st.size && hit.tail.equals(tail);
   // Changed mtime or ctime can reveal a prefix rewrite with the same size and tail.
-  if (unchanged && hit.mtime === st.mtimeMs && hit.ctime === st.ctimeMs) {
+  const sameVersion = unchanged && hit.mtime === st.mtimeMs && hit.ctime === st.ctimeMs;
+  if (sameVersion && !hit.replay) {
     cache.set(file, hit);
     return hit.state;
   }
-  let turn;
+  let result;
   try {
-    turn = scanFrom(file, st.size, tail);
+    result = scanFrom(file, st.size, tail, sameVersion ? hit.replay : undefined);
   } catch { cache.delete(file); return null; }
   // when the file last grew: a session that has written since it asked for
   // something has moved on from asking
-  const state = turn.state ? { ...turn.state, writtenAt: st.mtimeMs } : null;
-  cache.set(file, { tail, size: st.size, dev: st.dev, ino: st.ino, mtime: st.mtimeMs, ctime: st.ctimeMs, state });
+  const state = result.turn && result.turn.state ? { ...result.turn.state, writtenAt: st.mtimeMs } : null;
+  cache.set(file, { tail, size: st.size, dev: st.dev, ino: st.ino, mtime: st.mtimeMs, ctime: st.ctimeMs,
+    state, replay: result.replay });
   if (cache.size > CACHE_LIMIT) cache.delete(cache.keys().next().value);
   return state;
 }
