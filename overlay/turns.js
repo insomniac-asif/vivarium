@@ -20,10 +20,9 @@ const TAIL = 64 * 1024;
 const CACHE_LIMIT = 128;
 const REPLAY_IDLE_MS = 60 * 1000;
 const REPLAY_BUDGET = 1024 * 1024;
-const RECORD_LIMIT = 256 * 1024;
 
-// Retain at most 8 MiB of tails and 32 MiB of incomplete records. Recently polled
-// unfinished replays keep their slots; evicted sessions reconstruct from history.
+// Retain at most 128 transcripts and 8 MiB of tails. Recently polled unfinished
+// replays keep their slots; their pending records may span multiple polls.
 const cache = new Map();   // transcript path -> tail, file identity and turn state
 
 // Claude Code names a project directory after the working directory with every
@@ -83,27 +82,25 @@ function scan(text, previous = null) {
 }
 
 // Yield after a bounded history batch, resuming only while metadata and the
-// tail still match. Keep records larger than the tail, but fail closed on an
-// excessive record instead of allocating it or silently skipping a turn.
+// tail still match. The read budget bounds I/O, not valid record size. Join each
+// record's bytes only once when it ends, preserving JSON and split UTF-8 bytes.
 function scanFrom(file, size, tail, replay = { position: 0, turn: null, pending: [], pendingBytes: 0 }) {
   const consume = chunk => {
     let start = 0;
     while (start < chunk.length) {
       const newline = chunk.indexOf(10, start);
       const end = newline < 0 ? chunk.length : newline;
-      if (replay.pendingBytes + end - start > RECORD_LIMIT) return false;
       // History reads reuse their buffer, so retain copies until the record ends.
       if (end > start) {
         replay.pending.push(Buffer.from(chunk.subarray(start, end)));
         replay.pendingBytes += end - start;
       }
       if (newline < 0) break;
-      replay.turn = scan(Buffer.concat(replay.pending).toString('utf8'), replay.turn);
+      replay.turn = scan(Buffer.concat(replay.pending, replay.pendingBytes).toString('utf8'), replay.turn);
       replay.pending = [];
       replay.pendingBytes = 0;
       start = newline + 1;
     }
-    return true;
   };
   const prefix = size - tail.length;
   if (replay.position < prefix) {
@@ -114,21 +111,21 @@ function scanFrom(file, size, tail, replay = { position: 0, turn: null, pending:
       while (replay.position < end) {
         const len = Math.min(buf.length, end - replay.position);
         if (fs.readSync(fd, buf, 0, len, replay.position) !== len) throw new Error('short transcript read');
-        if (!consume(buf.subarray(0, len))) return { complete: true, turn: null };
+        consume(buf.subarray(0, len));
         replay.position += len;
       }
     } finally { fs.closeSync(fd); }
   }
   if (replay.position < prefix) return { complete: false, replay };
-  if (!consume(tail)) return { complete: true, turn: null };
-  return { complete: true, turn: scan(Buffer.concat(replay.pending).toString('utf8'), replay.turn) };
+  consume(tail);
+  return { complete: true, turn: scan(Buffer.concat(replay.pending, replay.pendingBytes).toString('utf8'), replay.turn) };
 }
 
 // { finishedAt, inFlight } or null when it cannot be told. Cold or changed files
 // replay from the beginning: a matching old tail cannot prove an intact prefix.
 // Each poll reads at most 1 MiB of history plus a 64 KiB tail. Until replay
-// completes, or when a record exceeds 256 KiB, report unknown rather than stale
-// state. Metadata changes restart pending replay, including ctime-only rewrites.
+// completes, report unknown rather than stale state. Metadata changes restart
+// pending replay, including ctime-only rewrites.
 function turnState(sessionId, cwd) {
   const file = transcriptPath(sessionId, cwd);
   if (!file) return null;

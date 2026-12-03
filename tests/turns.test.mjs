@@ -135,34 +135,48 @@ test('large cold and changed transcripts replay with a bounded amount of work pe
   replay(10, false);
 });
 
-test('oversized records cannot allocate or parse an unbounded JSONL line', t => {
+test('large records span bounded replay polls and are joined only when complete', t => {
   let peakBuffer = 0;
+  let largeJoins = 0;
   const observedBuffer = new Proxy(Buffer, {
     get(target, name) {
       if (!['alloc', 'from', 'concat'].includes(name)) return Reflect.get(target, name);
       return (...args) => {
         const value = target[name](...args);
         peakBuffer = Math.max(peakBuffer, value.length);
-        assert.ok(value.length <= 256 * 1024, `allocated a ${value.length}-byte record buffer`);
+        if (name === 'concat' && value.length > 64 * 1024) largeJoins++;
         return value;
       };
     },
   });
   const f = fixture({ bufferClass: observedBuffer });
-  const text = JSON.stringify(assistant(1, 'end_turn')) + '\n'
-    + JSON.stringify(assistant(2, 'tool_use', { padding: 'x'.repeat(32 * 1024 * 1024) })) + '\n'
+  const line = JSON.stringify(assistant(2, 'tool_use', { padding: 'x'.repeat(32 * 1024 * 1024) }));
+  const text = JSON.stringify(assistant(1, 'end_turn')) + '\n' + line + '\n'
     + JSON.stringify(assistant(0, 'end_turn')) + '\n';
   f.write('oversized-budget', text);
-  // Skipping an oversized turn must not return the older completion as truth.
-  for (let poll = 0; poll < 40; poll++) {
+  let state;
+  let polls = 0;
+  let peakBytes = 0;
+  do {
     const reads = f.reads.length;
-    assert.equal(f.turnState('oversized-budget', cwd), null);
-    assert.ok(f.reads.slice(reads).reduce((bytes, read) => bytes + read.length, 0)
-      <= 1024 * 1024 + 64 * 1024);
-  }
-  assert.ok(peakBuffer <= 256 * 1024, `peak allocated buffer was ${peakBuffer} bytes`);
-  t.diagnostic(`${Buffer.byteLength(text)}-byte transcript; peak allocated buffer ${peakBuffer} bytes`);
-  // Replacing the oversized history must recover without retaining its turn.
+    state = f.turnState('oversized-budget', cwd);
+    const pollReads = f.reads.slice(reads);
+    const bytes = pollReads.reduce((sum, read) => sum + read.length, 0);
+    peakBytes = Math.max(peakBytes, bytes);
+    assert.ok(bytes <= 1024 * 1024 + 64 * 1024);
+    assert.ok(pollReads.every(read => read.length <= 64 * 1024));
+    // Do not repeatedly join or parse an unfinished record at poll boundaries.
+    if (state === null) assert.ok(peakBuffer <= 64 * 1024);
+    assert.ok(++polls <= 40, 'a large stable record must eventually finish replay');
+  } while (state === null);
+  expectState(state, 2, true);
+  assert.ok(polls > 1);
+  assert.equal(largeJoins, 1);
+  assert.equal(peakBuffer, Buffer.byteLength(line));
+  assert.equal(f.turnState('oversized-budget', cwd), state);
+  t.diagnostic(`${Buffer.byteLength(text)}-byte transcript: ${polls} polls; peak ${peakBytes} read bytes; `
+    + `peak allocated buffer ${peakBuffer} bytes`);
+  // Replacing the large history must recover without retaining its turn.
   f.write('oversized-budget', [assistant(3, 'end_turn')]);
   expectState(f.turnState('oversized-budget', cwd), 3, false);
 });
@@ -201,7 +215,39 @@ test('unfinished replay preserves split records and retries cold after a later r
   expectState(f.turnState('pending-record', cwd), 20, true);
 });
 
-test('records at the parsing limit retain turn ordering and larger records report unknown', () => {
+for (const [reason, previousReason, inFlight] of [
+  ['end_turn', 'tool_use', false],
+  ['tool_use', 'end_turn', true],
+]) {
+  for (const warm of [false, true]) {
+    test(`${warm ? 'warm' : 'cold'} replay accepts a 266374-byte ${reason} record`, t => {
+      const f = fixture();
+      const first = JSON.stringify(assistant(1, previousReason)) + '\n';
+      if (warm) {
+        f.write('large-record', first);
+        expectState(f.turnState('large-record', cwd), 1, !inFlight);
+      }
+      const record = assistant(2, reason, { padding: '' });
+      record.padding = 'x'.repeat(266374 - Buffer.byteLength(JSON.stringify(record)));
+      const line = JSON.stringify(record);
+      assert.equal(Buffer.byteLength(line), 266374);
+      const text = first + line + '\n' + first;
+      f.write('large-record', text);
+      const reads = f.reads.length;
+      const state = f.turnState('large-record', cwd);
+      expectState(state, 2, inFlight);
+      const replayReads = f.reads.slice(reads);
+      const bytes = replayReads.reduce((sum, read) => sum + read.length, 0);
+      assert.equal(bytes, Buffer.byteLength(text));
+      assert.ok(replayReads.every(read => read.length <= 64 * 1024));
+      assert.equal(f.turnState('large-record', cwd), state);
+      assert.equal(f.reads.length, reads + replayReads.length + 1);
+      t.diagnostic(`266374-byte record; replayed ${bytes} bytes in ${replayReads.length} reads`);
+    });
+  }
+}
+
+test('record sizes around 256 KiB retain turn ordering without a size cutoff', () => {
   const f = fixture();
   const record = assistant(3, 'tool_use', { padding: '' });
   record.padding = 'x'.repeat(256 * 1024 - Buffer.byteLength(JSON.stringify(record)));
@@ -212,7 +258,7 @@ test('records at the parsing limit retain turn ordering and larger records repor
   expectState(f.turnState('record-limit', cwd), 3, true);
   record.padding += 'x';
   f.write('record-limit', JSON.stringify(record) + suffix);
-  assert.equal(f.turnState('record-limit', cwd), null);
+  expectState(f.turnState('record-limit', cwd), 3, true);
 });
 
 for (const sessions of [128, 129, 257]) {
