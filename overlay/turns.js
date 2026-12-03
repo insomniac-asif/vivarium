@@ -9,8 +9,9 @@
 // assistant record on the main chain carries a stop_reason: a finished turn
 // says end_turn (or stop_sequence / max_tokens / refusal), while a turn still
 // running says tool_use or nothing at all. Unchanged polls only read the tail;
-// changed transcripts reconstruct ordering in bounded chunks.
+// changed transcripts reconstruct ordering in bounded batches across polls.
 const fs = require('fs');
+const { createHash } = require('crypto');
 const path = require('path');
 const os = require('os');
 
@@ -18,10 +19,13 @@ const PROJECTS = path.join(os.homedir(), '.claude', 'projects');
 const DONE = new Set(['end_turn', 'stop_sequence', 'max_tokens', 'refusal']);
 const TAIL = 64 * 1024;
 const CACHE_LIMIT = 128;
+const REPLAY_IDLE_MS = 60 * 1000;
+const REPLAY_BUDGET = 1024 * 1024;
+const PENDING_LIMIT = 64 * 1024 * 1024;
 
-// Retain at most 8 MiB of tails. Evicted sessions reconstruct their high-water
-// mark from the transcript instead of retaining per-session data indefinitely.
-const cache = new Map();   // transcript path -> tail, file identity and turn high-water mark
+// Retain at most 128 transcripts, 8 MiB of tails and 64 MiB of pending records.
+// Recently polled unfinished replays keep their slots while within that budget.
+const cache = new Map();   // transcript path -> tail, file identity and turn state
 
 // Claude Code names a project directory after the working directory with every
 // character that is not a letter or digit replaced by a dash.
@@ -63,8 +67,8 @@ function scan(text, previous = null) {
     if (!isAssistant && !interrupted) continue;
     const timestamp = Date.parse(o.timestamp);
     const dated = Number.isFinite(timestamp);
-    // Keep the dated high-water mark across verified appends, even when its
-    // record has left the tail. Undated turns reset the dated run; equal
+    // Keep the dated high-water mark across chunks, even when its record has
+    // left the tail. Undated turns reset the dated run; equal
     // timestamps retain append order. Track datedness separately from zero.
     if (dated && datedState && state.finishedAt > timestamp) continue;
     const reason = isAssistant ? o.message.stop_reason : null;
@@ -79,57 +83,68 @@ function scan(text, previous = null) {
   return { state, dated: datedState };
 }
 
-// Replay from a known record boundary, retaining only the current record.
-// The read size bounds I/O, not valid record size. Join each record's bytes
-// once so large JSON and UTF-8 survive chunk boundaries without repeated copies.
-function scanFrom(file, size, tail, start = 0, previous = null) {
-  if (start === 0 && size === tail.length) return scan(tail.toString('utf8'), previous);
-  let turn = previous;
-  let pending = [];
-  let pendingBytes = 0;
-  const finishRecord = () => {
-    turn = scan(Buffer.concat(pending, pendingBytes).toString('utf8'), turn);
-    pending = [];
-    pendingBytes = 0;
-  };
+function readFrom(file, start, end, consume) {
+  if (start === end) return end;
+  const buf = Buffer.alloc(Math.min(end - start, TAIL));
+  const fd = fs.openSync(file, 'r');
+  try {
+    while (start < end) {
+      const len = Math.min(buf.length, end - start);
+      if (fs.readSync(fd, buf, 0, len, start) !== len) throw new Error('short transcript read');
+      consume(buf.subarray(0, len));
+      start += len;
+    }
+  } finally { fs.closeSync(fd); }
+  return end;
+}
+
+// Yield after a bounded history batch. Join each record's bytes only when it
+// ends, preserving JSON and split UTF-8 bytes. Hash consumed bytes so growing
+// replays can verify a fixed prefix before publishing any reconstructed state.
+function scanFrom(file, size, tail, replay = {
+  position: 0, turn: null, pending: [], pendingBytes: 0, hash: createHash('sha256'),
+}, budget = REPLAY_BUDGET) {
   const consume = chunk => {
+    replay.hash.update(chunk);
     let start = 0;
     while (start < chunk.length) {
       const newline = chunk.indexOf(10, start);
       const end = newline < 0 ? chunk.length : newline;
-      const part = chunk.subarray(start, end);
-      // History reads reuse their buffer, so pending pieces need their own bytes.
-      pending.push(Buffer.from(part));
-      pendingBytes += part.length;
+      // History reads reuse their buffer, so retain copies until the record ends.
+      if (end > start) {
+        replay.pending.push(Buffer.from(chunk.subarray(start, end)));
+        replay.pendingBytes += end - start;
+      }
       if (newline < 0) break;
-      finishRecord();
+      replay.turn = scan(Buffer.concat(replay.pending, replay.pendingBytes).toString('utf8'), replay.turn);
+      replay.pending = [];
+      replay.pendingBytes = 0;
       start = newline + 1;
     }
   };
   const prefix = size - tail.length;
-  if (start < prefix) {
-    const buf = Buffer.alloc(Math.min(prefix - start, TAIL));
-    const fd = fs.openSync(file, 'r');
-    try {
-      for (let position = start; position < prefix;) {
-        const len = Math.min(buf.length, prefix - position);
-        if (fs.readSync(fd, buf, 0, len, position) !== len) throw new Error('short transcript read');
-        consume(buf.subarray(0, len));
-        position += len;
-      }
-    } finally { fs.closeSync(fd); }
+  if (replay.position < prefix) {
+    replay.position = readFrom(file, replay.position, Math.min(prefix, replay.position + budget), consume);
   }
-  consume(tail.subarray(Math.max(0, start - prefix)));
-  finishRecord();
-  return turn;
+  if (replay.position < prefix) return { complete: false, replay };
+  consume(tail.subarray(replay.position - prefix));
+  replay.position = size;
+  return { complete: true, replay,
+    turn: scan(Buffer.concat(replay.pending, replay.pendingBytes).toString('utf8'), replay.turn) };
 }
 
-// { finishedAt, inFlight } or null when it cannot be told. Verified growth
-// replays appended records; cold or rewritten files replay from the beginning.
-// Each read is at most 64 KiB, including the tail and append verification.
+// { finishedAt, inFlight } or null when it cannot be told. Cold or changed files
+// replay from the beginning: a matching old tail cannot prove an intact prefix.
+// Each poll reads at most 1 MiB of history plus a 64 KiB tail. Until replay
+// completes, report unknown rather than stale state. Growth verifies a fixed
+// snapshot across polls before catching up; other metadata changes restart replay.
 function turnState(sessionId, cwd) {
   const file = transcriptPath(sessionId, cwd);
   if (!file) return null;
+  const polledAt = Date.now();
+  for (const [candidate, entry] of cache) {
+    if (entry.replay && polledAt - entry.polledAt >= REPLAY_IDLE_MS) cache.delete(candidate);
+  }
   let st;
   try { st = fs.statSync(file); } catch { cache.delete(file); return null; }
   let tail;
@@ -138,29 +153,63 @@ function turnState(sessionId, cwd) {
   cache.delete(file); // reinsert successful polls as most recently used
   const sameFile = hit && hit.dev === st.dev && hit.ino === st.ino;
   const unchanged = sameFile && hit.size === st.size && hit.tail.equals(tail);
-  // Either timestamp can reveal a prefix rewrite with the same size and tail.
-  if (unchanged && hit.mtime === st.mtimeMs && hit.ctime === st.ctimeMs) {
+  // Changed mtime or ctime can reveal a prefix rewrite with the same size and tail.
+  const sameVersion = unchanged && hit.mtime === st.mtimeMs && hit.ctime === st.ctimeMs;
+  if (sameVersion && !hit.replay) {
     cache.set(file, hit);
     return hit.state;
   }
-  let turn;
+  const growing = sameFile && st.size > hit.size;
+  const replay = sameVersion || growing ? hit && hit.replay : undefined;
+  if (growing && replay && !replay.snapshot) {
+    replay.snapshot = { size: hit.size, position: 0, hash: createHash('sha256') };
+  }
+  let result;
   try {
-    // A matching suffix cannot prove that an out-of-tail prefix survived a
-    // rewrite. Reuse state only when the cache covers the entire prior file.
-    const appended = sameFile && st.size > hit.size && hit.size === hit.tail.length &&
-      readTail(file, hit.size).equals(hit.tail);
-    // Replay every appended byte, not just those still visible in the tail.
-    // An unfinished last line may change as it grows; replay it cold
-    // so a previously parsed final record cannot leave a stale high-water mark.
-    turn = appended && hit.tail[hit.tail.length - 1] === 10
-      ? scanFrom(file, st.size, tail, hit.size, hit.turn)
-      : scanFrom(file, st.size, tail);
+    let budget = REPLAY_BUDGET;
+    const snapshot = replay && replay.snapshot;
+    if (snapshot) {
+      if (!snapshot.expected) {
+        const start = replay.position;
+        // Read to the frozen endpoint without retaining another tail buffer.
+        result = scanFrom(file, snapshot.size, Buffer.alloc(0), replay, budget);
+        budget -= replay.position - start;
+        if (result.complete) snapshot.expected = replay.hash.copy().digest('hex');
+      }
+      if (snapshot.expected) {
+        const start = snapshot.position;
+        snapshot.position = readFrom(file, start, Math.min(snapshot.size, start + budget),
+          chunk => snapshot.hash.update(chunk));
+        budget -= snapshot.position - start;
+        if (snapshot.position === snapshot.size) {
+          // Matching an old tail alone cannot rule out a rewritten prefix.
+          if (snapshot.hash.digest('hex') !== snapshot.expected) return null;
+          delete replay.snapshot;
+          result = scanFrom(file, st.size, tail, replay, budget);
+        } else result = { complete: false, replay };
+      }
+    } else result = scanFrom(file, st.size, tail, replay, budget);
   } catch { cache.delete(file); return null; }
   // when the file last grew: a session that has written since it asked for
   // something has moved on from asking
-  const state = turn.state ? { ...turn.state, writtenAt: st.mtimeMs } : null;
-  cache.set(file, { tail, size: st.size, dev: st.dev, ino: st.ino, mtime: st.mtimeMs, ctime: st.ctimeMs, turn, state });
-  if (cache.size > CACHE_LIMIT) cache.delete(cache.keys().next().value);
+  const state = result.turn && result.turn.state ? { ...result.turn.state, writtenAt: st.mtimeMs } : null;
+  cache.set(file, { tail, size: st.size, dev: st.dev, ino: st.ino, mtime: st.mtimeMs, ctime: st.ctimeMs,
+    state, replay: result.complete ? undefined : result.replay, polledAt });
+  let pendingBytes = 0;
+  for (const entry of cache.values()) pendingBytes += entry.replay ? entry.replay.pendingBytes : 0;
+  // Defer this replay when its retained record would exceed the shared budget.
+  // Replays exceeding the budget remain unknown and restart instead of growing
+  // process memory without limit. Other active replays can still finish.
+  if (pendingBytes > PENDING_LIMIT) cache.delete(file);
+  if (cache.size > CACHE_LIMIT) {
+    // Evict the oldest completed or idle entry. If every slot has a recently
+    // polled unfinished replay, defer this newcomer instead of erasing progress.
+    let victim = file;
+    for (const [candidate, entry] of cache) {
+      if (!entry.replay || polledAt - entry.polledAt >= REPLAY_IDLE_MS) { victim = candidate; break; }
+    }
+    cache.delete(victim);
+  }
   return state;
 }
 
