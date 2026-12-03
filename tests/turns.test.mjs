@@ -25,7 +25,7 @@ function interruption(seconds) {
 
 // Execute the real module with only an in-memory transcript filesystem. Never
 // consult the user's home, transcripts, hooks, Electron, or a live service.
-function fixture({ pathModule = path, home = '/offline-home', fileIds = true, statOverrides = {}, mapClass = Map, bufferClass = Buffer } = {}) {
+function fixture({ pathModule = path, home = '/offline-home', fileIds = true, statOverrides = {}, mapClass = Map } = {}) {
   const files = new Map();
   const reads = [];
   let clock = epoch;
@@ -53,7 +53,7 @@ function fixture({ pathModule = path, home = '/offline-home', fileIds = true, st
   };
   const module = { exports: {} };
   vm.runInNewContext(source, {
-    module, Buffer: bufferClass, Map: mapClass,
+    module, Buffer, Map: mapClass,
     require(name) {
       if (name === 'fs') return fs;
       if (name === 'path') return pathModule;
@@ -242,34 +242,47 @@ test('ctime-only rewrites invalidate a pending verification even when its tail i
   expectState(f.turnState('verification-ctime', cwd), 1, false);
 });
 
-test('oversized records cannot allocate or parse an unbounded JSONL line', t => {
-  let peakBuffer = 0;
-  const observedBuffer = new Proxy(Buffer, {
-    get(target, name) {
-      if (!['alloc', 'from', 'concat'].includes(name)) return Reflect.get(target, name);
-      return (...args) => {
-        const value = target[name](...args);
-        peakBuffer = Math.max(peakBuffer, value.length);
-        assert.ok(value.length <= 256 * 1024, `allocated a ${value.length}-byte record buffer`);
-        return value;
-      };
-    },
-  });
-  const f = fixture({ bufferClass: observedBuffer });
+test('a progress record above 256 KiB cannot hide a later turn on unchanged polls', t => {
+  const f = fixture();
+  const progress = JSON.stringify({ type: 'progress', padding: 'x'.repeat(300 * 1024) });
+  const text = JSON.stringify(assistant(1, 'end_turn')) + '\n' + progress + '\n'
+    + JSON.stringify(assistant(2, 'tool_use')) + '\n';
+  const writtenAt = f.write('large-progress', text);
+  const state = f.turnState('large-progress', cwd);
+  expectState(state, 2, true);
+  assert.equal(state.writtenAt, writtenAt);
+  const reads = f.reads.length;
+  assert.equal(f.turnState('large-progress', cwd), state);
+  assert.equal(f.reads.length, reads + 1);
+  assert.equal(f.reads.at(-1).length, 64 * 1024);
+  t.diagnostic(`${Buffer.byteLength(text)}-byte transcript; ${Buffer.byteLength(progress)}-byte progress record; unchanged poll reused the correct turn`);
+});
+
+test('a large turn spanning replay batches preserves ordering within the per-poll read budget', t => {
+  const f = fixture();
   const text = JSON.stringify(assistant(1, 'end_turn')) + '\n'
-    + JSON.stringify(assistant(2, 'tool_use', { padding: 'x'.repeat(32 * 1024 * 1024) })) + '\n'
+    + JSON.stringify({ padding: 'x'.repeat(32 * 1024 * 1024), ...assistant(2, 'tool_use') }) + '\n'
     + JSON.stringify(assistant(0, 'end_turn')) + '\n';
   f.write('oversized-budget', text);
-  // Skipping an oversized turn must not return the older completion as truth.
-  for (let poll = 0; poll < 40; poll++) {
+  let state = null;
+  let polls = 0;
+  let peakBytes = 0;
+  do {
     const reads = f.reads.length;
-    assert.equal(f.turnState('oversized-budget', cwd), null);
-    assert.ok(f.reads.slice(reads).reduce((bytes, read) => bytes + read.length, 0)
-      <= 1024 * 1024 + 64 * 1024);
-  }
-  assert.ok(peakBuffer <= 256 * 1024, `peak allocated buffer was ${peakBuffer} bytes`);
-  t.diagnostic(`${Buffer.byteLength(text)}-byte transcript; peak allocated buffer ${peakBuffer} bytes`);
-  // Replacing the oversized history must recover without retaining its turn.
+    state = f.turnState('oversized-budget', cwd);
+    const pollReads = f.reads.slice(reads);
+    const bytes = pollReads.reduce((total, read) => total + read.length, 0);
+    peakBytes = Math.max(peakBytes, bytes);
+    assert.ok(bytes <= 1024 * 1024 + 64 * 1024);
+    assert.ok(pollReads.every(read => read.length <= 64 * 1024));
+    assert.ok(++polls <= 40, 'a valid large record must eventually resolve');
+  } while (state === null);
+  expectState(state, 2, true);
+  const reads = f.reads.length;
+  assert.equal(f.turnState('oversized-budget', cwd), state);
+  assert.equal(f.reads.length, reads + 1);
+  t.diagnostic(`${Buffer.byteLength(text)}-byte transcript; ${polls} polls; peak ${peakBytes} bytes read per poll`);
+  // Replacing the large history must recover without retaining its turn.
   f.write('oversized-budget', [assistant(3, 'end_turn')]);
   expectState(f.turnState('oversized-budget', cwd), 3, false);
 });
@@ -308,7 +321,7 @@ test('unfinished replay preserves split records and retries cold after a later r
   expectState(f.turnState('pending-record', cwd), 20, true);
 });
 
-test('records at the parsing limit retain turn ordering and larger records report unknown', () => {
+test('records at and above the former 256 KiB limit retain turn ordering', () => {
   const f = fixture();
   const record = assistant(3, 'tool_use', { padding: '' });
   record.padding = 'x'.repeat(256 * 1024 - Buffer.byteLength(JSON.stringify(record)));
@@ -319,7 +332,7 @@ test('records at the parsing limit retain turn ordering and larger records repor
   expectState(f.turnState('record-limit', cwd), 3, true);
   record.padding += 'x';
   f.write('record-limit', JSON.stringify(record) + suffix);
-  assert.equal(f.turnState('record-limit', cwd), null);
+  expectState(f.turnState('record-limit', cwd), 3, true);
 });
 
 test('inactive transcript churn retains at most 128 sessions and 8 MiB of tail buffers', t => {
@@ -1171,7 +1184,7 @@ test('oversized replay filters malformed and sidechain records and accepts compl
   const f = fixture();
   const first = JSON.stringify(assistant(20, 'tool_use')) + '\n';
   // Put identifying fields after multiple chunks of padding.
-  const padding = 'x'.repeat(140 * 1024);
+  const padding = 'x'.repeat(300 * 1024);
   const latest = JSON.stringify({ padding, ...assistant(30, 'end_turn') });
   f.write('oversized-filter', first + latest.slice(0, -1));
   expectState(f.turnState('oversized-filter', cwd), 20, true);

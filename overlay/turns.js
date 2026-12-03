@@ -20,10 +20,10 @@ const DONE = new Set(['end_turn', 'stop_sequence', 'max_tokens', 'refusal']);
 const TAIL = 64 * 1024;
 const CACHE_LIMIT = 128;
 const REPLAY_BUDGET = 1024 * 1024;
-const RECORD_LIMIT = 256 * 1024;
 
-// Retain at most 8 MiB of tails and 32 MiB of incomplete records. Evicted
-// sessions reconstruct their high-water mark from the transcript.
+// Retain at most 8 MiB of tails. Incomplete records retain their bytes until
+// parsed; their size is determined by the transcript. Evicted sessions
+// reconstruct their high-water mark from the transcript.
 const cache = new Map();   // transcript path -> tail, file identity and turn state
 
 // Claude Code names a project directory after the working directory with every
@@ -83,30 +83,25 @@ function scan(text, previous = null) {
 }
 
 // Yield after a bounded history batch. Appends may extend a pending replay;
-// verify its consumed prefix before publishing. Keep records larger than the
-// tail, but fail closed on an excessive record instead of allocating it or
-// silently skipping a turn.
+// verify its consumed prefix before publishing. Records may span any number
+// of batches: a large record must not hide later turns or lose ordering.
 function scanFrom(file, size, tail, replay = {
-  position: 0, turn: null, pending: [], pendingBytes: 0, hash: createHash('sha256'),
+  position: 0, turn: null, pending: [], hash: createHash('sha256'),
 }, budget = REPLAY_BUDGET) {
   const consume = chunk => {
     let start = 0;
     while (start < chunk.length) {
       const newline = chunk.indexOf(10, start);
       const end = newline < 0 ? chunk.length : newline;
-      if (replay.pendingBytes + end - start > RECORD_LIMIT) return false;
       // History reads reuse their buffer, so retain copies until the record ends.
       if (end > start) {
         replay.pending.push(Buffer.from(chunk.subarray(start, end)));
-        replay.pendingBytes += end - start;
       }
       if (newline < 0) break;
       replay.turn = scan(Buffer.concat(replay.pending).toString('utf8'), replay.turn);
       replay.pending = [];
-      replay.pendingBytes = 0;
       start = newline + 1;
     }
-    return true;
   };
   const prefix = size - tail.length;
   if (replay.position < prefix) {
@@ -117,7 +112,7 @@ function scanFrom(file, size, tail, replay = {
       while (replay.position < end) {
         const len = Math.min(buf.length, end - replay.position);
         if (fs.readSync(fd, buf, 0, len, replay.position) !== len) throw new Error('short transcript read');
-        if (!consume(buf.subarray(0, len))) return { complete: true, turn: null };
+        consume(buf.subarray(0, len));
         replay.hash.update(buf.subarray(0, len));
         replay.position += len;
       }
@@ -125,7 +120,7 @@ function scanFrom(file, size, tail, replay = {
   }
   if (replay.position < prefix) return { complete: false, replay };
   const suffix = tail.subarray(Math.max(0, replay.position - prefix));
-  if (!consume(suffix)) return { complete: true, turn: null };
+  consume(suffix);
   replay.hash.update(suffix);
   replay.position = size;
   return { complete: true, turn: scan(Buffer.concat(replay.pending).toString('utf8'), replay.turn), checkpoint: replay };
@@ -153,8 +148,8 @@ function verifyFrom(file, size, verification) {
 // { finishedAt, inFlight } or null when it cannot be told. Cold or changed files
 // replay from the beginning: a matching old tail cannot prove an intact prefix.
 // Each poll reads at most 1 MiB of history plus a 64 KiB tail. Until replay
-// completes, or when a record exceeds 256 KiB, report unknown rather than stale
-// state. Same-size metadata changes restart pending replay, including ctime-only
+// completes, report unknown rather than stale state. Same-size metadata
+// changes restart pending replay, including ctime-only
 // rewrites. Growth can resume pending work, followed by bounded prefix verification.
 function turnState(sessionId, cwd) {
   const file = transcriptPath(sessionId, cwd);
