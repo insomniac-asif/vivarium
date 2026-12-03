@@ -9,19 +9,38 @@
 // assistant record on the main chain carries a stop_reason: a finished turn
 // says end_turn (or stop_sequence / max_tokens / refusal), while a turn still
 // running says tool_use or nothing at all. Unchanged polls only read the tail;
-// changed transcripts reconstruct ordering in bounded chunks.
+// changed transcripts reconstruct ordering in bounded batches across polls.
 const fs = require('fs');
 const path = require('path');
 const os = require('os');
+const { createHash } = require('crypto');
 
 const PROJECTS = path.join(os.homedir(), '.claude', 'projects');
 const DONE = new Set(['end_turn', 'stop_sequence', 'max_tokens', 'refusal']);
 const TAIL = 64 * 1024;
 const CACHE_LIMIT = 128;
+const CACHE_BYTES = 64 * 1024 * 1024;
+const REPLAY_BUDGET = 1024 * 1024;
 
-// Retain at most 8 MiB of tails. Evicted sessions reconstruct their high-water
-// mark from the transcript instead of retaining per-session data indefinitely.
-const cache = new Map();   // transcript path -> tail, file identity and turn high-water mark
+// Retain at most 8 MiB of tails and 64 MiB total, including unfinished records.
+// Evicted sessions reconstruct their high-water mark from the transcript. A
+// replay too large to retain stays unknown and retries cold; never skip its record.
+const cache = new Map();   // transcript path -> tail, file identity and turn state
+
+function remember(file, entry) {
+  entry.bytes = entry.tail.length + (entry.replay
+    ? entry.replay.pending.reduce((bytes, chunk) => bytes + chunk.length, 0) : 0);
+  // An entry that cannot fit must not evict every other session before itself.
+  if (entry.bytes > CACHE_BYTES) return;
+  cache.set(file, entry);
+  let bytes = 0;
+  for (const retained of cache.values()) bytes += retained.bytes;
+  for (const [oldest, retained] of cache) {
+    if (cache.size <= CACHE_LIMIT && bytes <= CACHE_BYTES) break;
+    bytes -= retained.bytes;
+    cache.delete(oldest);
+  }
+}
 
 // Claude Code names a project directory after the working directory with every
 // character that is not a letter or digit replaced by a dash.
@@ -63,8 +82,8 @@ function scan(text, previous = null) {
     if (!isAssistant && !interrupted) continue;
     const timestamp = Date.parse(o.timestamp);
     const dated = Number.isFinite(timestamp);
-    // Keep the dated high-water mark across verified appends, even when its
-    // record has left the tail. Undated turns reset the dated run; equal
+    // Keep the dated high-water mark across chunks, even when its record has
+    // left the tail. Undated turns reset the dated run; equal
     // timestamps retain append order. Track datedness separately from zero.
     if (dated && datedState && state.finishedAt > timestamp) continue;
     const reason = isAssistant ? o.message.stop_reason : null;
@@ -79,54 +98,78 @@ function scan(text, previous = null) {
   return { state, dated: datedState };
 }
 
-// Replay from a known record boundary, retaining only the current record.
-// The read size bounds I/O, not valid record size. Join each record's bytes
-// once so large JSON and UTF-8 survive chunk boundaries without repeated copies.
-function scanFrom(file, size, tail, start = 0, previous = null) {
-  if (start === 0 && size === tail.length) return scan(tail.toString('utf8'), previous);
-  let turn = previous;
-  let pending = [];
-  let pendingBytes = 0;
-  const finishRecord = () => {
-    turn = scan(Buffer.concat(pending, pendingBytes).toString('utf8'), turn);
-    pending = [];
-    pendingBytes = 0;
-  };
+// Yield after a bounded history batch. Appends may extend a pending replay;
+// verify its consumed prefix before publishing. Records may span any number
+// of batches: a large record must not hide later turns or lose ordering.
+function scanFrom(file, size, tail, replay = {
+  position: 0, turn: null, pending: [], hash: createHash('sha256'),
+}, budget = REPLAY_BUDGET) {
   const consume = chunk => {
     let start = 0;
     while (start < chunk.length) {
       const newline = chunk.indexOf(10, start);
       const end = newline < 0 ? chunk.length : newline;
-      const part = chunk.subarray(start, end);
-      // History reads reuse their buffer, so pending pieces need their own bytes.
-      pending.push(Buffer.from(part));
-      pendingBytes += part.length;
+      // History reads reuse their buffer, so retain copies until the record ends.
+      if (end > start) {
+        // Unpooled copies make retained byte counts include the entire backing store.
+        const pending = Buffer.alloc(end - start);
+        chunk.copy(pending, 0, start, end);
+        replay.pending.push(pending);
+      }
       if (newline < 0) break;
-      finishRecord();
+      replay.turn = scan(Buffer.concat(replay.pending).toString('utf8'), replay.turn);
+      replay.pending = [];
       start = newline + 1;
     }
   };
   const prefix = size - tail.length;
-  if (start < prefix) {
-    const buf = Buffer.alloc(Math.min(prefix - start, TAIL));
+  if (replay.position < prefix) {
+    const end = Math.min(prefix, replay.position + budget);
+    const buf = Buffer.alloc(Math.min(end - replay.position, TAIL));
     const fd = fs.openSync(file, 'r');
     try {
-      for (let position = start; position < prefix;) {
-        const len = Math.min(buf.length, prefix - position);
-        if (fs.readSync(fd, buf, 0, len, position) !== len) throw new Error('short transcript read');
+      while (replay.position < end) {
+        const len = Math.min(buf.length, end - replay.position);
+        if (fs.readSync(fd, buf, 0, len, replay.position) !== len) throw new Error('short transcript read');
         consume(buf.subarray(0, len));
-        position += len;
+        replay.hash.update(buf.subarray(0, len));
+        replay.position += len;
       }
     } finally { fs.closeSync(fd); }
   }
-  consume(tail.subarray(Math.max(0, start - prefix)));
-  finishRecord();
-  return turn;
+  if (replay.position < prefix) return { complete: false, replay };
+  const suffix = tail.subarray(Math.max(0, replay.position - prefix));
+  consume(suffix);
+  replay.hash.update(suffix);
+  replay.position = size;
+  return { complete: true, turn: scan(Buffer.concat(replay.pending).toString('utf8'), replay.turn), checkpoint: replay };
 }
 
-// { finishedAt, inFlight } or null when it cannot be told. Verified growth
-// replays appended records; cold or rewritten files replay from the beginning.
-// Each read is at most 64 KiB, including the tail and append verification.
+// Check the entire consumed prefix, not just a matching old tail: a writer may
+// rewrite an early turn and append bookkeeping in the same update. Pin the
+// verification length so further appends cannot keep restarting this work.
+function verifyFrom(file, size, verification) {
+  const start = verification.position;
+  const end = Math.min(size, start + REPLAY_BUDGET);
+  const buf = Buffer.alloc(Math.min(end - start, TAIL));
+  const fd = fs.openSync(file, 'r');
+  try {
+    while (verification.position < end) {
+      const len = Math.min(buf.length, end - verification.position);
+      if (fs.readSync(fd, buf, 0, len, verification.position) !== len) throw new Error('short transcript read');
+      verification.hash.update(buf.subarray(0, len));
+      verification.position += len;
+    }
+  } finally { fs.closeSync(fd); }
+  return verification.position - start;
+}
+
+// { finishedAt, inFlight } or null when it cannot be told. Cold or changed files
+// replay from the beginning: a matching old tail cannot prove an intact prefix.
+// Each poll reads at most 1 MiB of history plus a 64 KiB tail. Until replay
+// completes, report unknown rather than stale state. Same-size metadata
+// changes restart pending replay, including ctime-only
+// rewrites. Growth can resume pending work, followed by bounded prefix verification.
 function turnState(sessionId, cwd) {
   const file = transcriptPath(sessionId, cwd);
   if (!file) return null;
@@ -138,29 +181,38 @@ function turnState(sessionId, cwd) {
   cache.delete(file); // reinsert successful polls as most recently used
   const sameFile = hit && hit.dev === st.dev && hit.ino === st.ino;
   const unchanged = sameFile && hit.size === st.size && hit.tail.equals(tail);
-  // Either timestamp can reveal a prefix rewrite with the same size and tail.
-  if (unchanged && hit.mtime === st.mtimeMs && hit.ctime === st.ctimeMs) {
+  // Changed mtime or ctime can reveal a prefix rewrite with the same size and tail.
+  const sameVersion = unchanged && hit.mtime === st.mtimeMs && hit.ctime === st.ctimeMs;
+  if (sameVersion && !hit.replay) {
     cache.set(file, hit);
     return hit.state;
   }
-  let turn;
+  let result;
+  const resumable = sameVersion || (sameFile && st.size > hit.size);
+  let replay = resumable ? hit.replay : undefined;
+  let verification = resumable ? hit.verification : undefined;
+  if (replay && !sameVersion) replay.changed = true;
   try {
-    // A matching suffix cannot prove that an out-of-tail prefix survived a
-    // rewrite. Reuse state only when the cache covers the entire prior file.
-    const appended = sameFile && st.size > hit.size && hit.size === hit.tail.length &&
-      readTail(file, hit.size).equals(hit.tail);
-    // Replay every appended byte, not just those still visible in the tail.
-    // An unfinished last line may change as it grows; replay it cold
-    // so a previously parsed final record cannot leave a stale high-water mark.
-    turn = appended && hit.tail[hit.tail.length - 1] === 10
-      ? scanFrom(file, st.size, tail, hit.size, hit.turn)
-      : scanFrom(file, st.size, tail);
+    let budget = REPLAY_BUDGET;
+    if (verification) {
+      budget -= verifyFrom(file, replay.position, verification);
+      if (verification.position === replay.position) {
+        if (verification.hash.digest('hex') !== replay.hash.copy().digest('hex')) return null;
+        verification = undefined;
+        replay.changed = false;
+      }
+    }
+    result = verification ? { replay } : scanFrom(file, st.size, tail, replay, budget);
+    if (result.checkpoint && result.checkpoint.changed) {
+      verification = { position: 0, hash: createHash('sha256') };
+      result = { replay: result.checkpoint };
+    }
   } catch { cache.delete(file); return null; }
   // when the file last grew: a session that has written since it asked for
   // something has moved on from asking
-  const state = turn.state ? { ...turn.state, writtenAt: st.mtimeMs } : null;
-  cache.set(file, { tail, size: st.size, dev: st.dev, ino: st.ino, mtime: st.mtimeMs, ctime: st.ctimeMs, turn, state });
-  if (cache.size > CACHE_LIMIT) cache.delete(cache.keys().next().value);
+  const state = result.turn && result.turn.state ? { ...result.turn.state, writtenAt: st.mtimeMs } : null;
+  remember(file, { tail, size: st.size, dev: st.dev, ino: st.ino, mtime: st.mtimeMs, ctime: st.ctimeMs,
+    state, replay: result.replay, verification });
   return state;
 }
 

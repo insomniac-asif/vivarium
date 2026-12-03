@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import * as crypto from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { test } from 'node:test';
@@ -57,6 +58,7 @@ function fixture({ pathModule = path, home = '/offline-home', fileIds = true, st
       if (name === 'fs') return fs;
       if (name === 'path') return pathModule;
       if (name === 'os') return { homedir: () => home };
+      if (name === 'crypto') return crypto;
       throw new Error('unexpected dependency: ' + name);
     },
   }, { filename: 'overlay/turns.js' });
@@ -103,6 +105,236 @@ test('normal turn progression and unchanged polls reuse parsed state after readi
   }
 });
 
+test('large cold and changed transcripts replay with a bounded amount of work per poll', t => {
+  const f = fixture();
+  const padding = JSON.stringify({ type: 'progress', padding: 'x'.repeat(32 * 1024) }) + '\n';
+  let text = JSON.stringify(assistant(9, 'tool_use')) + '\n' + padding.repeat(1024);
+  const replay = (seconds, inFlight) => {
+    let state;
+    let polls = 0;
+    let peakBytes = 0;
+    do {
+      const reads = f.reads.length;
+      state = f.turnState('bounded-replay', cwd);
+      const pollReads = f.reads.slice(reads);
+      const bytes = pollReads.reduce((total, read) => total + read.length, 0);
+      peakBytes = Math.max(peakBytes, bytes);
+      assert.ok(bytes <= 1024 * 1024 + 64 * 1024, `one poll read ${bytes} bytes`);
+      assert.ok(pollReads.every(read => read.length <= 64 * 1024));
+      assert.ok(++polls <= 40, 'a stable transcript must eventually finish replay');
+    } while (state === null);
+    expectState(state, seconds, inFlight);
+    assert.ok(polls > 1, 'large transcripts must yield between replay batches');
+    t.diagnostic(`${Buffer.byteLength(text)} bytes: ${polls} polls; peak ${peakBytes} bytes per poll`);
+    assert.equal(f.turnState('bounded-replay', cwd), state);
+  };
+  f.write('bounded-replay', text);
+  replay(9, true);
+  text += JSON.stringify(assistant(10, 'end_turn')) + '\n';
+  f.write('bounded-replay', text);
+  replay(10, false);
+});
+
+test('pending history replay finishes while bookkeeping continues to append', t => {
+  const f = fixture();
+  const padding = JSON.stringify({ type: 'progress', padding: 'x'.repeat(32 * 1024) }) + '\n';
+  let text = JSON.stringify(assistant(9, 'end_turn')) + '\n' + padding.repeat(96);
+  const initialBytes = Buffer.byteLength(text);
+  let resolved = 0;
+  let peakBytes = 0;
+  for (let poll = 0; poll < 8; poll++) {
+    text += JSON.stringify({ type: 'progress', poll }) + '\n';
+    const writtenAt = f.write('appending-replay', text);
+    const reads = f.reads.length;
+    const state = f.turnState('appending-replay', cwd);
+    const pollReads = f.reads.slice(reads);
+    const bytes = pollReads.reduce((total, read) => total + read.length, 0);
+    peakBytes = Math.max(peakBytes, bytes);
+    assert.ok(bytes <= 1024 * 1024 + 64 * 1024, `one poll read ${bytes} bytes`);
+    assert.ok(pollReads.every(read => read.length <= 64 * 1024));
+    if (state !== null) {
+      expectState(state, 9, false);
+      assert.equal(state.writtenAt, writtenAt);
+      resolved++;
+    }
+  }
+  t.diagnostic(`${initialBytes}-byte history: ${resolved} completed polls during 8 appends; peak ${peakBytes} bytes per poll`);
+  assert.ok(resolved > 0, 'bookkeeping appends must not starve an already-recorded completion');
+});
+
+test('a growing prefix rewrite cannot publish the turn consumed by pending replay', t => {
+  const f = fixture();
+  const padding = (JSON.stringify({ type: 'progress', padding: 'x'.repeat(32 * 1024) }) + '\n').repeat(40);
+  const original = JSON.stringify(assistant(9, 'tool_use')) + '\n' + padding;
+  let text = JSON.stringify(assistant(1, 'end_turn')) + '\n' + padding;
+  assert.equal(Buffer.byteLength(original), Buffer.byteLength(text));
+  assert.deepEqual(Buffer.from(original).subarray(-64 * 1024), Buffer.from(text).subarray(-64 * 1024));
+  f.write('pending-growth-rewrite', original);
+  assert.equal(f.turnState('pending-growth-rewrite', cwd), null);
+  let resolved = false;
+  for (let poll = 0; poll < 12; poll++) {
+    text += JSON.stringify({ type: 'progress', poll }) + '\n';
+    f.write('pending-growth-rewrite', text);
+    const reads = f.reads.length;
+    const state = f.turnState('pending-growth-rewrite', cwd);
+    assert.ok(f.reads.slice(reads).reduce((bytes, read) => bytes + read.length, 0)
+      <= 1024 * 1024 + 64 * 1024);
+    if (state !== null) {
+      expectState(state, 1, false);
+      resolved = true;
+    }
+  }
+  assert.ok(resolved, 'a rejected prefix must retry from the current history');
+  t.diagnostic('same-inode prefix rewrite plus continued appends recovered without publishing the old turn');
+});
+
+test('verification preserves an unfinished final record and includes turns appended during its checks', () => {
+  const f = fixture();
+  const padding = (JSON.stringify({ type: 'progress', padding: 'x'.repeat(32 * 1024) }) + '\n').repeat(40);
+  let text = JSON.stringify(assistant(9, 'end_turn')) + '\n' + padding;
+  const latest = JSON.stringify(assistant(20, 'tool_use', { padding: '\u00e9'.repeat(40 * 1024) }));
+  f.write('verification-suffix', text);
+  assert.equal(f.turnState('verification-suffix', cwd), null);
+  text += latest.slice(0, -1);
+  f.write('verification-suffix', text);
+  assert.equal(f.turnState('verification-suffix', cwd), null);
+  // Forward replay has reached EOF, but its consumed prefix is still unverified.
+  assert.equal(f.turnState('verification-suffix', cwd), null);
+  text += '}\n' + JSON.stringify(assistant(10, 'end_turn')); // no final newline
+  const writtenAt = f.write('verification-suffix', text);
+  const state = f.turnState('verification-suffix', cwd);
+  expectState(state, 20, true);
+  assert.equal(state.writtenAt, writtenAt);
+  assert.equal(f.turnState('verification-suffix', cwd), state);
+});
+
+test('verification read failures discard pending state and retry from byte zero', () => {
+  const f = fixture();
+  const padding = (JSON.stringify({ type: 'progress', padding: 'x'.repeat(32 * 1024) }) + '\n').repeat(40);
+  let text = JSON.stringify(assistant(9, 'end_turn')) + '\n' + padding;
+  f.write('verification-read-error', text);
+  assert.equal(f.turnState('verification-read-error', cwd), null);
+  text += JSON.stringify({ type: 'progress' }) + '\n';
+  f.write('verification-read-error', text);
+  assert.equal(f.turnState('verification-read-error', cwd), null);
+  f.failNextRead(1); // tail succeeds, prefix verification fails
+  assert.equal(f.turnState('verification-read-error', cwd), null);
+  const reads = f.reads.length;
+  assert.equal(f.turnState('verification-read-error', cwd), null);
+  assert.equal(f.reads[reads + 1].position, 0);
+  expectState(f.turnState('verification-read-error', cwd), 9, false);
+});
+
+test('ctime-only rewrites invalidate a pending verification even when its tail is identical', () => {
+  const f = fixture();
+  const padding = (JSON.stringify({ type: 'progress', padding: 'x'.repeat(32 * 1024) }) + '\n').repeat(40);
+  let text = JSON.stringify(assistant(9, 'tool_use')) + '\n' + padding;
+  f.write('verification-ctime', text, cwd, epoch, epoch);
+  assert.equal(f.turnState('verification-ctime', cwd), null);
+  text += JSON.stringify({ type: 'progress' }) + '\n';
+  f.write('verification-ctime', text, cwd, epoch, epoch + 1);
+  assert.equal(f.turnState('verification-ctime', cwd), null);
+  const rewritten = JSON.stringify(assistant(1, 'end_turn')) + text.slice(text.indexOf('\n'));
+  assert.equal(Buffer.byteLength(rewritten), Buffer.byteLength(text));
+  assert.deepEqual(Buffer.from(rewritten).subarray(-64 * 1024), Buffer.from(text).subarray(-64 * 1024));
+  f.write('verification-ctime', rewritten, cwd, epoch, epoch + 2);
+  assert.equal(f.turnState('verification-ctime', cwd), null);
+  expectState(f.turnState('verification-ctime', cwd), 1, false);
+});
+
+test('a progress record above 256 KiB cannot hide a later turn on unchanged polls', t => {
+  const f = fixture();
+  const progress = JSON.stringify({ type: 'progress', padding: 'x'.repeat(300 * 1024) });
+  const text = JSON.stringify(assistant(1, 'end_turn')) + '\n' + progress + '\n'
+    + JSON.stringify(assistant(2, 'tool_use')) + '\n';
+  const writtenAt = f.write('large-progress', text);
+  const state = f.turnState('large-progress', cwd);
+  expectState(state, 2, true);
+  assert.equal(state.writtenAt, writtenAt);
+  const reads = f.reads.length;
+  assert.equal(f.turnState('large-progress', cwd), state);
+  assert.equal(f.reads.length, reads + 1);
+  assert.equal(f.reads.at(-1).length, 64 * 1024);
+  t.diagnostic(`${Buffer.byteLength(text)}-byte transcript; ${Buffer.byteLength(progress)}-byte progress record; unchanged poll reused the correct turn`);
+});
+
+test('a large turn spanning replay batches preserves ordering within the per-poll read budget', t => {
+  const f = fixture();
+  const text = JSON.stringify(assistant(1, 'end_turn')) + '\n'
+    + JSON.stringify({ padding: 'x'.repeat(32 * 1024 * 1024), ...assistant(2, 'tool_use') }) + '\n'
+    + JSON.stringify(assistant(0, 'end_turn')) + '\n';
+  f.write('oversized-budget', text);
+  let state = null;
+  let polls = 0;
+  let peakBytes = 0;
+  do {
+    const reads = f.reads.length;
+    state = f.turnState('oversized-budget', cwd);
+    const pollReads = f.reads.slice(reads);
+    const bytes = pollReads.reduce((total, read) => total + read.length, 0);
+    peakBytes = Math.max(peakBytes, bytes);
+    assert.ok(bytes <= 1024 * 1024 + 64 * 1024);
+    assert.ok(pollReads.every(read => read.length <= 64 * 1024));
+    assert.ok(++polls <= 40, 'a valid large record must eventually resolve');
+  } while (state === null);
+  expectState(state, 2, true);
+  const reads = f.reads.length;
+  assert.equal(f.turnState('oversized-budget', cwd), state);
+  assert.equal(f.reads.length, reads + 1);
+  t.diagnostic(`${Buffer.byteLength(text)}-byte transcript; ${polls} polls; peak ${peakBytes} bytes read per poll`);
+  // Replacing the large history must recover without retaining its turn.
+  f.write('oversized-budget', [assistant(3, 'end_turn')]);
+  expectState(f.turnState('oversized-budget', cwd), 3, false);
+});
+
+for (const changedTime of ['mtime', 'ctime']) {
+  test(`a ${changedTime}-only prefix rewrite restarts unfinished replay without mixing sessions`, () => {
+    const f = fixture();
+    const padding = (JSON.stringify({ type: 'progress', padding: 'x'.repeat(32 * 1024) }) + '\n').repeat(40);
+    const original = JSON.stringify(assistant(9, 'tool_use')) + '\n' + padding;
+    const rewritten = JSON.stringify(assistant(1, 'end_turn')) + '\n' + padding;
+    assert.equal(Buffer.byteLength(original), Buffer.byteLength(rewritten));
+    assert.deepEqual(Buffer.from(original).subarray(-64 * 1024), Buffer.from(rewritten).subarray(-64 * 1024));
+    f.write('pending-a', original, cwd, epoch, epoch);
+    f.write('pending-b', JSON.stringify(assistant(8, 'tool_use')) + '\n' + padding, cwd, epoch, epoch);
+    assert.equal(f.turnState('pending-a', cwd), null);
+    assert.equal(f.turnState('pending-b', cwd), null);
+    f.write('pending-a', rewritten, cwd,
+      epoch + (changedTime === 'mtime' ? 1 : 0), epoch + (changedTime === 'ctime' ? 1 : 0));
+    assert.equal(f.turnState('pending-a', cwd), null);
+    expectState(f.turnState('pending-b', cwd), 8, true);
+    expectState(f.turnState('pending-a', cwd), 1, false);
+  });
+}
+
+test('unfinished replay preserves split records and retries cold after a later read failure', () => {
+  const f = fixture();
+  const padding = (JSON.stringify({ type: 'progress', padding: 'x'.repeat(32 * 1024) }) + '\n').repeat(31);
+  const newest = JSON.stringify(assistant(20, 'tool_use', { padding: 'x'.repeat(140 * 1024) })) + '\n';
+  assert.ok(Buffer.byteLength(padding) < 1024 * 1024);
+  assert.ok(Buffer.byteLength(padding + newest) > 1024 * 1024 + 64 * 1024);
+  f.write('pending-record', padding + newest + JSON.stringify(assistant(10, 'end_turn')) + '\n');
+  assert.equal(f.turnState('pending-record', cwd), null);
+  f.failNextRead(1); // the tail succeeds; the next history batch fails
+  assert.equal(f.turnState('pending-record', cwd), null);
+  assert.equal(f.turnState('pending-record', cwd), null); // retry must start from byte zero
+  expectState(f.turnState('pending-record', cwd), 20, true);
+});
+
+test('records at and above the former 256 KiB limit retain turn ordering', () => {
+  const f = fixture();
+  const record = assistant(3, 'tool_use', { padding: '' });
+  record.padding = 'x'.repeat(256 * 1024 - Buffer.byteLength(JSON.stringify(record)));
+  const line = JSON.stringify(record);
+  assert.equal(Buffer.byteLength(line), 256 * 1024);
+  const suffix = '\n' + JSON.stringify(assistant(1, 'end_turn')) + '\n';
+  f.write('record-limit', line + suffix);
+  expectState(f.turnState('record-limit', cwd), 3, true);
+  record.padding += 'x';
+  f.write('record-limit', JSON.stringify(record) + suffix);
+  expectState(f.turnState('record-limit', cwd), 3, true);
+});
+
 test('inactive transcript churn retains at most 128 sessions and 8 MiB of tail buffers', t => {
   let cache;
   class ObservedMap extends Map {
@@ -128,6 +360,83 @@ test('inactive transcript churn retains at most 128 sessions and 8 MiB of tail b
   assert.ok(retainedBytes <= 8 * 1024 * 1024, `retained ${retainedBytes} tail bytes; limit is 8 MiB`);
   assert.equal(cache.has(f.transcriptPath('inactive-0', cwd)), false);
   assert.equal(cache.has(f.transcriptPath('inactive-999', cwd)), true);
+});
+
+test('unfinished records share a bounded cache byte budget and evicted replay recovers cold', t => {
+  let cache;
+  class ObservedMap extends Map {
+    constructor() { super(); cache = this; }
+  }
+  const f = fixture({ mapClass: ObservedMap });
+  const partial = JSON.stringify(assistant(20, 'tool_use')) + '\n'
+    + '{"type":"progress","padding":"' + 'x'.repeat(8 * 1024 * 1024);
+  const retainedBytes = () => [...cache.values()].reduce((bytes, entry) => bytes
+    + entry.tail.byteLength
+    + (entry.replay?.pending ?? []).reduce((sum, chunk) => sum + chunk.byteLength, 0), 0);
+  let peakBytes = 0;
+  let peakReadBytes = 0;
+  for (let session = 0; session < 16; session++) {
+    const sessionId = 'pending-memory-' + session;
+    f.write(sessionId, partial);
+    for (let poll = 0; poll < 7; poll++) {
+      const reads = f.reads.length;
+      assert.equal(f.turnState(sessionId, cwd), null);
+      const pollReads = f.reads.slice(reads);
+      const bytes = pollReads.reduce((sum, read) => sum + read.length, 0);
+      peakReadBytes = Math.max(peakReadBytes, bytes);
+      assert.ok(bytes <= 1024 * 1024 + 64 * 1024);
+      assert.ok(pollReads.every(read => read.length <= 64 * 1024));
+      peakBytes = Math.max(peakBytes, retainedBytes());
+    }
+  }
+  t.diagnostic(`16 unfinished records: peak ${peakBytes} retained bytes; ${cache.size} entries; peak ${peakReadBytes} bytes read per poll`);
+  assert.ok(peakBytes <= 64 * 1024 * 1024, 'tails and unfinished records must share a 64 MiB cache budget');
+  assert.equal(cache.has(f.transcriptPath('pending-memory-0', cwd)), false);
+  assert.equal(cache.has(f.transcriptPath('pending-memory-15', cwd)), true);
+  // Finishing an evicted record must reconstruct the out-of-tail high-water mark.
+  const writtenAt = f.write('pending-memory-0', partial + '"}\n'
+    + JSON.stringify(assistant(10, 'end_turn')) + '\n');
+  const reads = f.reads.length;
+  let state = null;
+  let polls = 0;
+  do {
+    state = f.turnState('pending-memory-0', cwd);
+    assert.ok(retainedBytes() <= 64 * 1024 * 1024);
+    assert.ok(++polls <= 10, 'an evicted replay must resolve when polled again');
+  } while (state === null);
+  assert.equal(f.reads[reads + 1].position, 0);
+  expectState(state, 20, true);
+  assert.equal(state.writtenAt, writtenAt);
+  t.diagnostic(`evicted replay recovered in ${polls} polls without accepting a late completion`);
+});
+
+test('a replay exceeding the entire byte budget stays unknown without evicting other sessions', t => {
+  let cache;
+  class ObservedMap extends Map {
+    constructor() { super(); cache = this; }
+  }
+  const f = fixture({ mapClass: ObservedMap });
+  f.write('small-neighbor', [assistant(30, 'end_turn')]);
+  const neighbor = f.turnState('small-neighbor', cwd);
+  expectState(neighbor, 30, false);
+  f.write('over-budget', JSON.stringify(assistant(20, 'tool_use')) + '\n'
+    + '{"type":"progress","padding":"' + 'x'.repeat(65 * 1024 * 1024));
+  for (let poll = 0; poll < 64; poll++) {
+    const reads = f.reads.length;
+    assert.equal(f.turnState('over-budget', cwd), null);
+    assert.ok(f.reads.slice(reads).reduce((bytes, read) => bytes + read.length, 0)
+      <= 1024 * 1024 + 64 * 1024);
+  }
+  assert.equal(cache.has(f.transcriptPath('over-budget', cwd)), false,
+    'a single oversized replay must not remain cached');
+  assert.equal(f.turnState('small-neighbor', cwd), neighbor);
+  const reads = f.reads.length;
+  assert.equal(f.turnState('over-budget', cwd), null);
+  assert.equal(f.reads[reads + 1].position, 0);
+  f.write('over-budget', [assistant(1, 'end_turn')]);
+  expectState(f.turnState('over-budget', cwd), 1, false);
+  assert.equal(f.turnState('small-neighbor', cwd), neighbor);
+  t.diagnostic('64 history batches: oversized replay discarded, cold retry began at byte zero, replacement recovered');
 });
 
 test('unchanged active polls retain ordering while evicted sessions are read cold and remain isolated', () => {
@@ -198,7 +507,7 @@ for (const [reason, lateReason, inFlight] of [
   }
 }
 
-test('cold replay carries JSON and UTF-8 bytes across chunks and ignores large non-turn records', () => {
+test('cold replay carries JSON and UTF-8 bytes across chunks and ignores oversized non-turn records', () => {
   const f = fixture();
   const empty = JSON.stringify({ type: 'progress', padding: '' }) + '\n';
   const prefix = JSON.stringify({ type: 'progress',
@@ -236,7 +545,7 @@ for (const [reason, previousReason, inFlight] of [
   ['tool_use', 'end_turn', true],
   ['end_turn', 'tool_use', false],
 ]) {
-  test(`a large verified append replays an out-of-tail ${reason} turn`, () => {
+  test(`a large append replays an out-of-tail ${reason} turn`, () => {
     const f = fixture();
     let text = JSON.stringify(assistant(1, previousReason)) + '\n';
     f.write('append-gap', text);
@@ -301,7 +610,7 @@ test('a failed append history read clears the cache and retries cold', () => {
   const text = first + JSON.stringify(assistant(2, 'tool_use')) + '\n'
     + JSON.stringify({ type: 'progress', padding: 'x'.repeat(140 * 1024) }) + '\n';
   f.write('append-failure', text);
-  f.failNextRead(2); // final tail and append verification succeed; history fails
+  f.failNextRead(2); // final tail and first history chunk succeed; second chunk fails
   assert.equal(f.turnState('append-failure', cwd), null);
   assert.equal(cache.size, 0);
   expectState(f.turnState('append-failure', cwd), 2, true);
@@ -756,49 +1065,13 @@ test('same-size rewrites with preserved mtime invalidate cached state and cached
   assert.equal(f.reads.length, 4);
 });
 
-for (const [previousReason, reason, inFlight] of [
-  ['tool_use', 'end_turn', false],
-  ['end_turn', 'tool_use', true],
+for (const [previousReason, reason, inFlight, changedTime] of [
+  ['tool_use', 'end_turn', false, 'mtime'],
+  ['end_turn', 'tool_use', true, 'mtime'],
+  ['tool_use', 'end_turn', false, 'ctime'],
+  ['end_turn', 'tool_use', true, 'ctime'],
 ]) {
-  test(`growing prefix rewrites reset an out-of-tail ${previousReason} turn despite a matching old tail`, t => {
-    const padding = JSON.stringify({ type: 'progress', padding: 'x'.repeat(70 * 1024) }) + '\n';
-    const original = JSON.stringify(assistant(20, previousReason)) + '\n' + padding;
-    const appended = JSON.stringify(assistant(2, reason)) + '\n';
-    const rewritten = JSON.stringify(assistant(1, reason)) + '\n' + padding + appended;
-    const originalBytes = Buffer.byteLength(original);
-    assert.equal(originalBytes, 71810);
-    assert.equal(Buffer.byteLength(rewritten), 71907);
-    // Truncate-and-regrow preserves the entire cached suffix at its old offset.
-    assert.deepEqual(Buffer.from(rewritten).subarray(originalBytes - 64 * 1024, originalBytes),
-      Buffer.from(original).subarray(-64 * 1024));
-    for (const fileIds of [true, false]) {
-      const f = fixture({ fileIds });
-      for (const session of ['append-control', 'growing-rewrite']) {
-        f.write(session, original, cwd, epoch, epoch);
-        expectState(f.turnState(session, cwd), 20, !inFlight);
-      }
-      // A real append must still ignore a late event, with or without file IDs.
-      f.write('append-control', original + appended, cwd, epoch + 1, epoch + 1);
-      expectState(f.turnState('append-control', cwd), 20, !inFlight);
-      // write() preserves the inode while replacing bytes before the old tail.
-      const writtenAt = f.write('growing-rewrite', rewritten, cwd, epoch + 1, epoch + 1);
-      const reads = f.reads.length;
-      const warm = f.turnState('growing-rewrite', cwd);
-      const cold = fixture({ fileIds });
-      cold.write('growing-rewrite', rewritten, cwd, writtenAt, epoch + 1);
-      const expected = cold.turnState('growing-rewrite', cwd);
-      expectState(expected, 2, inFlight);
-      expectState(warm, 2, inFlight);
-      assert.deepEqual({ ...warm }, { ...expected });
-      assert.equal(warm.writtenAt, writtenAt);
-      assert.ok(f.reads.slice(reads).every(read => read.length <= 64 * 1024));
-      assert.equal(f.turnState('growing-rewrite', cwd), warm);
-      expectState(f.turnState('append-control', cwd), 20, !inFlight);
-    }
-    t.diagnostic('71810 -> 71907 bytes; warm/cold parity and append controls with and without file IDs');
-  });
-
-  test(`same-size prefix rewrites replay an out-of-tail ${reason} turn when mtime changes`, () => {
+  test(`same-size prefix rewrites replay an out-of-tail ${reason} turn when only ${changedTime} changes`, () => {
     const f = fixture();
     const padding = JSON.stringify({ type: 'progress', padding: 'x'.repeat(70 * 1024) }) + '\n';
     const original = JSON.stringify(assistant(20, previousReason)) + '\n' + padding;
@@ -807,12 +1080,14 @@ for (const [previousReason, reason, inFlight] of [
     assert.deepEqual(Buffer.from(original).subarray(-64 * 1024), Buffer.from(rewritten).subarray(-64 * 1024));
     f.write('prefix-rewrite', original, cwd, epoch, epoch);
     expectState(f.turnState('prefix-rewrite', cwd), 20, !inFlight);
-    // write() preserves the inode; only an out-of-tail record and mtime change.
-    const writtenAt = f.write('prefix-rewrite', rewritten, cwd, epoch + 1, epoch + 1);
+    // write() preserves the inode; only an out-of-tail record and one timestamp change.
+    const mtimeMs = epoch + (changedTime === 'mtime' ? 1 : 0);
+    const ctimeMs = epoch + (changedTime === 'ctime' ? 1 : 0);
+    const writtenAt = f.write('prefix-rewrite', rewritten, cwd, mtimeMs, ctimeMs);
     const reads = f.reads.length;
     const warm = f.turnState('prefix-rewrite', cwd);
     const cold = fixture();
-    cold.write('prefix-rewrite', rewritten, cwd, writtenAt, epoch + 1);
+    cold.write('prefix-rewrite', rewritten, cwd, writtenAt, ctimeMs);
     const expected = cold.turnState('prefix-rewrite', cwd);
     expectState(expected, 1, inFlight);
     expectState(warm, 1, inFlight);
@@ -826,70 +1101,70 @@ for (const [previousReason, reason, inFlight] of [
   });
 }
 
-test('same-size prefix rewrites invalidate cached null and turn state when mtime changes', () => {
-  const f = fixture();
-  const valid = JSON.stringify(assistant(1, 'end_turn')) + '\n'
-    + JSON.stringify({ type: 'progress', padding: 'x'.repeat(70 * 1024) }) + '\n';
-  const invalid = valid.replace('{', '!');
-  assert.equal(Buffer.byteLength(valid), Buffer.byteLength(invalid));
-  assert.deepEqual(Buffer.from(valid).subarray(-64 * 1024), Buffer.from(invalid).subarray(-64 * 1024));
-  f.write('null-prefix-rewrite', invalid, cwd, epoch, epoch);
-  assert.equal(f.turnState('null-prefix-rewrite', cwd), null);
-  f.write('null-prefix-rewrite', valid, cwd, epoch + 1, epoch + 1);
-  const state = f.turnState('null-prefix-rewrite', cwd);
-  expectState(state, 1, false);
-  assert.equal(state.writtenAt, epoch + 1);
-  f.write('null-prefix-rewrite', invalid, cwd, epoch + 2, epoch + 2);
-  assert.equal(f.turnState('null-prefix-rewrite', cwd), null);
-});
-
-test('ctime-only prefix rewrites invalidate cached turns and cached null despite unchanged mtime and tail', t => {
-  const padding = JSON.stringify({ type: 'progress', padding: 'x'.repeat(70 * 1024) }) + '\n';
-  let cases = 0;
-  for (const fileIds of [true, false]) {
-    for (const [before, after, seconds, inFlight] of [
-      [assistant(20, 'tool_use'), assistant(1, 'end_turn'), 1, false],
-      [assistant(20, 'end_turn'), assistant(1, 'tool_use'), 1, true],
-      [assistant(20, 'end_turn'), null, null, null],
-      [null, assistant(1, 'end_turn'), 1, false],
-    ]) {
-      const f = fixture({ fileIds });
-      const record = JSON.stringify(before || after) + '\n';
-      const invalid = record.replace('{', '!');
-      const original = (before ? JSON.stringify(before) + '\n' : invalid) + padding;
-      const rewritten = (after ? JSON.stringify(after) + '\n' : invalid) + padding;
+for (const [changedTime, mtimeStep, ctimeStep] of [
+  ['mtime and ctime', 1, 1],
+  ['mtime', 1, 0],
+  ['ctime', 0, 1],
+  ['neither timestamp', 0, 0],
+]) {
+  for (const [previousReason, reason, inFlight] of [
+    ['tool_use', 'end_turn', false],
+    ['end_turn', 'tool_use', true],
+  ]) {
+    test(`growing prefix rewrites replay an out-of-tail ${reason} turn with ${changedTime} changed`, t => {
+      const f = fixture();
+      const padding = JSON.stringify({ type: 'progress', padding: 'x'.repeat(70 * 1024) }) + '\n';
+      const original = JSON.stringify(assistant(20, previousReason)) + '\n' + padding;
+      const rewritten = JSON.stringify(assistant(1, reason)) + '\n' + padding;
       assert.equal(Buffer.byteLength(original), Buffer.byteLength(rewritten));
-      assert.deepEqual(Buffer.from(original).subarray(-64 * 1024), Buffer.from(rewritten).subarray(-64 * 1024));
-      f.write('ctime-rewrite', original, cwd, epoch, epoch);
-      const previous = f.turnState('ctime-rewrite', cwd);
-      if (before) expectState(previous, 20, before.message.stop_reason === 'tool_use');
-      else assert.equal(previous, null);
-      assert.equal(f.turnState('ctime-rewrite', cwd), previous);
-
+      const oldSize = Buffer.byteLength(original);
+      const text = rewritten + JSON.stringify({ type: 'progress', data: 'append' }) + '\n';
+      // Preserve every byte checked by the old append verifier at its original offset.
+      assert.deepEqual(Buffer.from(text).subarray(oldSize - 64 * 1024, oldSize),
+        Buffer.from(original).subarray(-64 * 1024));
+      f.write('growing-prefix-rewrite', original, cwd, epoch, epoch);
+      expectState(f.turnState('growing-prefix-rewrite', cwd), 20, !inFlight);
+      const writtenAt = f.write('growing-prefix-rewrite', text, cwd,
+        epoch + mtimeStep, epoch + ctimeStep);
       const reads = f.reads.length;
-      f.write('ctime-rewrite', rewritten, cwd, epoch, epoch + 1);
-      const warm = f.turnState('ctime-rewrite', cwd);
-      const cold = fixture({ fileIds });
-      cold.write('ctime-rewrite', rewritten, cwd, epoch, epoch + 1);
-      const expected = cold.turnState('ctime-rewrite', cwd);
-      if (after) {
-        expectState(warm, seconds, inFlight);
-        assert.equal(warm.writtenAt, epoch);
-        assert.deepEqual({ ...warm }, { ...expected });
-      } else {
-        assert.equal(warm, null);
-        assert.equal(expected, null);
-      }
+      const warm = f.turnState('growing-prefix-rewrite', cwd);
+      const cold = fixture();
+      cold.write('growing-prefix-rewrite', text, cwd, writtenAt, epoch + ctimeStep);
+      const expected = cold.turnState('growing-prefix-rewrite', cwd);
+      expectState(expected, 1, inFlight);
+      expectState(warm, 1, inFlight);
+      assert.deepEqual({ ...warm }, { ...expected });
       const replayReads = f.reads.slice(reads);
+      const replayBytes = replayReads.reduce((bytes, read) => bytes + read.length, 0);
+      t.diagnostic(`${oldSize} -> ${Buffer.byteLength(text)} bytes; replayed ${replayBytes} bytes in ${replayReads.length} reads`);
       assert.ok(replayReads.every(read => read.length <= 64 * 1024));
-      assert.equal(replayReads.reduce((bytes, read) => bytes + read.length, 0), Buffer.byteLength(rewritten));
-      assert.equal(f.turnState('ctime-rewrite', cwd), warm);
+      assert.equal(replayBytes, Buffer.byteLength(text));
+      assert.equal(f.turnState('growing-prefix-rewrite', cwd), warm);
       assert.equal(f.reads.length, reads + replayReads.length + 1);
-      cases++;
-    }
+    });
   }
-  t.diagnostic(`${cases} ctime-only rewrites: warm/cold parity, unchanged polls, cached null, and absent file IDs`);
-});
+}
+
+for (const changedTime of ['mtime', 'ctime']) {
+  test(`same-size prefix rewrites invalidate cached null and turn state when only ${changedTime} changes`, () => {
+    const f = fixture();
+    const valid = JSON.stringify(assistant(1, 'end_turn')) + '\n'
+      + JSON.stringify({ type: 'progress', padding: 'x'.repeat(70 * 1024) }) + '\n';
+    const invalid = valid.replace('{', '!');
+    assert.equal(Buffer.byteLength(valid), Buffer.byteLength(invalid));
+    assert.deepEqual(Buffer.from(valid).subarray(-64 * 1024), Buffer.from(invalid).subarray(-64 * 1024));
+    const mtimeStep = changedTime === 'mtime' ? 1 : 0;
+    const ctimeStep = changedTime === 'ctime' ? 1 : 0;
+    f.write('null-prefix-rewrite', invalid, cwd, epoch, epoch);
+    assert.equal(f.turnState('null-prefix-rewrite', cwd), null);
+    const writtenAt = f.write('null-prefix-rewrite', valid, cwd, epoch + mtimeStep, epoch + ctimeStep);
+    const state = f.turnState('null-prefix-rewrite', cwd);
+    expectState(state, 1, false);
+    assert.equal(state.writtenAt, writtenAt);
+    f.write('null-prefix-rewrite', invalid, cwd, epoch + 2 * mtimeStep, epoch + 2 * ctimeStep);
+    assert.equal(f.turnState('null-prefix-rewrite', cwd), null);
+  });
+}
 
 test('identical or unavailable file identity metadata cannot hide changed tail content', () => {
   for (const statOverrides of [
@@ -936,105 +1211,76 @@ test('transient read failures return unknown and retry without a metadata change
 
 test('a partial last line is ignored until complete, including interruption records', () => {
   const f = fixture();
-  for (const record of [assistant(2, 'tool_use'), interruption(2),
-    assistant(2, 'end_turn', { message: { content: 'x'.repeat(140 * 1024), stop_reason: 'end_turn' } }),
-    { ...interruption(2), padding: 'x'.repeat(140 * 1024) },
-  ]) {
+  for (const record of [assistant(2, 'tool_use'), interruption(2)]) {
     const prefix = JSON.stringify(assistant(1, 'end_turn')) + '\n';
     const line = JSON.stringify(record);
     f.write('partial', prefix + line.slice(0, -1));
     expectState(f.turnState('partial', cwd), 1, false);
     // A valid final JSON record does not require a trailing newline.
     f.write('partial', prefix + line);
-    expectState(f.turnState('partial', cwd), 2,
-      record.type === 'assistant' && record.message.stop_reason === 'tool_use', record.type === 'user');
+    expectState(f.turnState('partial', cwd), 2, record.type === 'assistant', record.type === 'user');
   }
 });
 
-test('a complete 71815-byte latest assistant ends the turn on cold scans and verified appends', t => {
-  const latest = assistant(2, 'end_turn', { message: { content: '', stop_reason: 'end_turn' } });
-  latest.message.content = 'x'.repeat(71815 - Buffer.byteLength(JSON.stringify(latest)));
-  const line = JSON.stringify(latest);
-  assert.equal(Buffer.byteLength(line), 71815);
-  let cases = 0;
-  for (const appended of [false, true]) {
-    for (const ending of ['\n', '']) {
+for (const [reason, previousReason, inFlight] of [
+  ['end_turn', 'tool_use', false],
+  ['tool_use', 'end_turn', true],
+]) {
+  for (const [warm, kib] of [[false, 70], [true, 70], [false, 140], [true, 140]]) {
+    test(`${warm ? 'warm' : 'cold'} replay honors the newest ${kib} KiB ${reason} record`, t => {
       const f = fixture();
-      const first = JSON.stringify(assistant(1, 'tool_use')) + '\n';
-      if (appended) {
-        f.write('reported-large-turn', first);
-        expectState(f.turnState('reported-large-turn', cwd), 1, true);
+      const first = JSON.stringify(assistant(20, previousReason)) + '\n';
+      const latest = JSON.stringify(assistant(30, reason, { padding: 'x'.repeat(kib * 1024) }));
+      assert.ok(Buffer.byteLength(latest) > 64 * 1024);
+      if (warm) {
+        f.write('oversized-latest', first);
+        expectState(f.turnState('oversized-latest', cwd), 20, !inFlight);
       }
-      f.write('reported-large-turn', first + line + ending);
-      const state = f.turnState('reported-large-turn', cwd);
-      expectState(state, 2, false);
-      assert.ok(f.reads.every(read => read.length <= 64 * 1024));
-      assert.equal(f.turnState('reported-large-turn', cwd), state);
-      cases++;
-    }
+      // A valid final record needs no newline, even when it spans read chunks.
+      const text = first + latest;
+      const writtenAt = f.write('oversized-latest', text);
+      const reads = f.reads.length;
+      const state = f.turnState('oversized-latest', cwd);
+      expectState(state, 30, inFlight);
+      assert.equal(state.writtenAt, writtenAt);
+      const replayReads = f.reads.slice(reads);
+      const replayBytes = replayReads.reduce((bytes, read) => bytes + read.length, 0);
+      t.diagnostic(`${Buffer.byteLength(latest)}-byte latest record; replayed ${replayBytes} bytes in ${replayReads.length} reads`);
+      assert.ok(replayReads.every(read => read.length <= 64 * 1024));
+      assert.equal(replayBytes, Buffer.byteLength(text));
+      assert.equal(f.turnState('oversized-latest', cwd), state);
+      assert.equal(f.reads.length, reads + replayReads.length + 1);
+      // A following newline and a smaller late record must preserve the large turn.
+      f.write('oversized-latest', text + '\n' + JSON.stringify(assistant(25, previousReason)) + '\n');
+      expectState(f.turnState('oversized-latest', cwd), 30, inFlight);
+    });
   }
-  t.diagnostic(`${cases} cases: 71815-byte completion supersedes the older in-flight state`);
-});
-
-for (const appended of [false, true]) {
-  test(`${appended ? 'verified appends' : 'cold scans'} retain large latest turn events with bounded reads`, t => {
-    const f = fixture();
-    const first = JSON.stringify(assistant(1, 'tool_use')) + '\n';
-    let cases = 0;
-    let largestRecord = 0;
-    for (const [reason, inFlight, interrupted] of [
-      ['end_turn', false, false], ['stop_sequence', false, false],
-      ['max_tokens', false, true], ['refusal', false, true],
-      ['tool_use', true, false], [null, true, false],
-    ]) {
-      for (const ending of ['\n', '']) {
-        // Multiple reused read chunks, UTF-8, escaped syntax and fields after
-        // the content must all survive reconstruction of the same JSON record.
-        const line = JSON.stringify(assistant(2, reason, {
-          message: { content: [{ type: 'text', text: 'x\u{1f30d}"\\\n{}'.repeat(20 * 1024) }], stop_reason: reason },
-        }));
-        largestRecord = Math.max(largestRecord, Buffer.byteLength(line));
-        assert.ok(Buffer.byteLength(line) > 3 * 64 * 1024);
-        const sessionId = 'large-' + cases++;
-        if (appended) {
-          f.write(sessionId, first);
-          expectState(f.turnState(sessionId, cwd), 1, true);
-        }
-        const text = first + line + ending;
-        const reads = f.reads.length;
-        const writtenAt = f.write(sessionId, text);
-        const state = f.turnState(sessionId, cwd);
-        expectState(state, 2, inFlight, interrupted);
-        assert.equal(state.writtenAt, writtenAt);
-        const replayReads = f.reads.slice(reads);
-        assert.ok(replayReads.every(read => read.length <= 64 * 1024));
-        assert.equal(replayReads.reduce((bytes, read) => bytes + read.length, 0), Buffer.byteLength(text));
-        assert.equal(f.turnState(sessionId, cwd), state);
-        assert.equal(f.reads.length, reads + replayReads.length + 1);
-      }
-    }
-    t.diagnostic(`${cases} large turn cases; largest record ${largestRecord} bytes; reads <= 65536 bytes`);
-  });
 }
 
-test('large sidechain, non-turn and malformed records cannot replace the main turn', () => {
+test('oversized replay filters malformed and sidechain records and accepts completed turns and interruptions', () => {
   const f = fixture();
-  const padding = 'x'.repeat(140 * 1024);
-  const first = JSON.stringify(assistant(2, 'tool_use')) + '\n';
-  for (const line of [
-    JSON.stringify(assistant(99, 'end_turn', { padding, isSidechain: true })),
-    JSON.stringify({ type: 'progress', padding, message: { stop_reason: 'end_turn' } }),
-    JSON.stringify({ ...interruption(99), message: { content: [{ type: 'tool_result', content: padding }] } }),
-    JSON.stringify(assistant(99, 'end_turn', { padding })).slice(0, -1),
+  const first = JSON.stringify(assistant(20, 'tool_use')) + '\n';
+  // Put identifying fields after multiple chunks of padding.
+  const padding = 'x'.repeat(300 * 1024);
+  const latest = JSON.stringify({ padding, ...assistant(30, 'end_turn') });
+  f.write('oversized-filter', first + latest.slice(0, -1));
+  expectState(f.turnState('oversized-filter', cwd), 20, true);
+  const completed = first + latest + '\n';
+  f.write('oversized-filter', completed);
+  expectState(f.turnState('oversized-filter', cwd), 30, false);
+  for (const ignored of [
+    JSON.stringify({ padding, ...assistant(40, 'tool_use', { isSidechain: true }) }),
+    JSON.stringify({ padding, ...assistant(40, 'tool_use') }).slice(0, -1),
+    JSON.stringify({ padding, type: 'progress', data: assistant(40, 'tool_use') }),
   ]) {
-    f.write('large-filtered', first + line + '\n');
-    expectState(f.turnState('large-filtered', cwd), 2, true);
+    f.write('oversized-filter', completed + ignored);
+    expectState(f.turnState('oversized-filter', cwd), 30, false);
   }
-  f.write('large-filtered', first + JSON.stringify(assistant(3, 'end_turn', { padding })) + '\n');
-  expectState(f.turnState('large-filtered', cwd), 3, false);
+  f.write('oversized-filter', completed + JSON.stringify({ padding, ...interruption(40) }));
+  expectState(f.turnState('oversized-filter', cwd), 40, false, true);
 });
 
-test('cold transcript scans use bounded reads and retain ordering from large records', () => {
+test('cold transcript scans use bounded reads and preserve oversized turn ordering', () => {
   const f = fixture();
   const text = JSON.stringify(assistant(99, 'tool_use', { padding: 'x'.repeat(70 * 1024) }))
     + '\n' + JSON.stringify(assistant(1, 'end_turn')) + '\n';
