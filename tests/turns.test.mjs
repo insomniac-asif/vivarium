@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { test } from 'node:test';
@@ -56,6 +57,7 @@ function fixture({ pathModule = path, home = '/offline-home', fileIds = true, st
     Date: { parse: Date.parse, now: () => clock },
     require(name) {
       if (name === 'fs') return fs;
+      if (name === 'crypto') return { createHash };
       if (name === 'path') return pathModule;
       if (name === 'os') return { homedir: () => home };
       throw new Error('unexpected dependency: ' + name);
@@ -133,6 +135,78 @@ test('large cold and changed transcripts replay with a bounded amount of work pe
   text += JSON.stringify(assistant(10, 'end_turn')) + '\n';
   f.write('bounded-replay', text);
   replay(10, false);
+});
+
+for (const rewrite of [false, true]) {
+  test(`unfinished replay finishes during continuous appends${rewrite ? ' and rejects a rewritten prefix' : ''}`, t => {
+    const f = fixture();
+    const padding = (JSON.stringify({ type: 'progress', padding: 'x'.repeat(32 * 1024) }) + '\n').repeat(40);
+    let text = JSON.stringify(assistant(9, 'tool_use')) + '\n' + padding;
+    f.write('growing-replay', text);
+    assert.equal(f.turnState('growing-replay', cwd), null);
+    if (rewrite) text = JSON.stringify(assistant(1, 'end_turn')) + '\n' + padding;
+    let state = null;
+    let polls = 1;
+    let peakBytes = 0;
+    while (state === null && polls < 12) {
+      text += JSON.stringify({ type: 'progress', data: polls }) + '\n';
+      f.write('growing-replay', text);
+      const reads = f.reads.length;
+      state = f.turnState('growing-replay', cwd);
+      const pollReads = f.reads.slice(reads);
+      const bytes = pollReads.reduce((sum, read) => sum + read.length, 0);
+      peakBytes = Math.max(peakBytes, bytes);
+      assert.ok(bytes <= 1024 * 1024 + 64 * 1024);
+      assert.ok(pollReads.every(read => read.length <= 64 * 1024));
+      polls++;
+    }
+    t.diagnostic(`${polls} polls with appends; peak ${peakBytes} read bytes`);
+    expectState(state, rewrite ? 1 : 9, !rewrite);
+    assert.equal(state.writtenAt, f.turnState('growing-replay', cwd).writtenAt);
+  });
+}
+
+test('growing replay preserves a split record and catches up with turns appended during verification', () => {
+  const f = fixture();
+  const record = JSON.stringify(assistant(20, 'tool_use', { padding: 'x'.repeat(3 * 1024 * 1024) + '\u00e9' }));
+  let text = JSON.stringify(assistant(1, 'end_turn')) + '\n' + record.slice(0, -3);
+  f.write('growing-record', text);
+  assert.equal(f.turnState('growing-record', cwd), null);
+  text += record.slice(-3) + '\n';
+  let state = null;
+  let polls = 1;
+  while (state === null && polls < 12) {
+    // Verification must not publish the old snapshot in place of a newer turn.
+    text += JSON.stringify(assistant(20 + polls, 'end_turn')) + '\n';
+    f.write('growing-record', text);
+    const reads = f.reads.length;
+    state = f.turnState('growing-record', cwd);
+    assert.ok(f.reads.slice(reads).reduce((sum, read) => sum + read.length, 0) <= 1024 * 1024 + 64 * 1024);
+    if (state !== null) expectState(state, 20 + polls, false);
+    polls++;
+  }
+  assert.ok(state, 'split records must survive growth and bounded verification');
+});
+
+test('a failed growing replay verification discards progress before a cold retry', () => {
+  let cache;
+  class ObservedMap extends Map {
+    constructor() { super(); cache = this; }
+  }
+  const f = fixture({ mapClass: ObservedMap });
+  const padding = (JSON.stringify({ type: 'progress', padding: 'x'.repeat(32 * 1024) }) + '\n').repeat(40);
+  let text = JSON.stringify(assistant(9, 'tool_use')) + '\n' + padding;
+  f.write('verification-retry', text);
+  assert.equal(f.turnState('verification-retry', cwd), null);
+  text += JSON.stringify({ type: 'progress' }) + '\n';
+  f.write('verification-retry', text);
+  assert.equal(f.turnState('verification-retry', cwd), null);
+  f.failNextRead(1); // tail succeeds; the next verification read fails
+  assert.equal(f.turnState('verification-retry', cwd), null);
+  assert.equal(cache.size, 0);
+  f.write('verification-retry', JSON.stringify(assistant(1, 'end_turn')) + '\n' + padding);
+  assert.equal(f.turnState('verification-retry', cwd), null);
+  expectState(f.turnState('verification-retry', cwd), 1, false);
 });
 
 test('large records span bounded replay polls and are joined only when complete', t => {
@@ -339,7 +413,53 @@ test('idle unfinished replays yield cache slots while actively polled replays ke
   expectState(f.turnState('idle-0', cwd), 10, true);
   assert.equal(f.turnState('waiting', cwd), null);
   expectState(f.turnState('waiting', cwd), 2, false);
-  assert.equal(cache.size, 128);
+  assert.equal(cache.size, 2, 'all idle replays must expire, leaving only the two active sessions');
+});
+
+test('pending record buffers are bounded across sessions without starving bounded records', t => {
+  let cache;
+  class ObservedMap extends Map {
+    constructor() { super(); cache = this; }
+  }
+  const f = fixture({ mapClass: ObservedMap });
+  const text = JSON.stringify(assistant(2, 'tool_use', { padding: 'x'.repeat(12 * 1024 * 1024) })) + '\n';
+  const retained = () => [...cache.values()].reduce((sum, entry) => sum + (entry.replay?.pendingBytes ?? 0), 0);
+  for (let i = 0; i < 7; i++) f.write('pending-budget-' + i, text);
+  let peakBytes = 0;
+  const resolved = new Set();
+  for (let cycle = 0; cycle < 32 && resolved.size < 7; cycle++) {
+    for (let i = 0; i < 7; i++) {
+      const state = f.turnState('pending-budget-' + i, cwd);
+      if (state !== null) {
+        expectState(state, 2, true);
+        resolved.add(i);
+      }
+      peakBytes = Math.max(peakBytes, retained());
+      assert.ok(retained() <= 64 * 1024 * 1024, `retained ${retained()} pending bytes`);
+    }
+  }
+  assert.equal(resolved.size, 7, 'memory pressure must allow each bounded record to finish');
+  t.diagnostic(`7 records resolved; peak ${peakBytes} pending bytes`);
+});
+
+test('idle pending record buffers expire without cache overflow', t => {
+  let cache;
+  class ObservedMap extends Map {
+    constructor() { super(); cache = this; }
+  }
+  const f = fixture({ mapClass: ObservedMap });
+  const text = JSON.stringify(assistant(2, 'tool_use', { padding: 'x'.repeat(12 * 1024 * 1024) })) + '\n';
+  const retained = () => [...cache.values()].reduce((sum, entry) => sum + (entry.replay?.pendingBytes ?? 0), 0);
+  f.write('abandoned', text);
+  for (let poll = 0; poll < 10; poll++) assert.equal(f.turnState('abandoned', cwd), null);
+  const before = retained();
+  assert.ok(before > 0);
+  f.advanceTime(10 * 60 * 1000);
+  f.write('other-session', [assistant(3, 'end_turn')]);
+  expectState(f.turnState('other-session', cwd), 3, false);
+  assert.equal(cache.has(f.transcriptPath('abandoned', cwd)), false);
+  assert.equal(retained(), 0, 'idle pending buffers must expire below the entry limit');
+  t.diagnostic(`idle retained bytes: ${before} -> ${retained()}`);
 });
 
 test('inactive transcript churn retains at most 128 sessions and 8 MiB of tail buffers', t => {

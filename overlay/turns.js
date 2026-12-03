@@ -11,6 +11,7 @@
 // running says tool_use or nothing at all. Unchanged polls only read the tail;
 // changed transcripts reconstruct ordering in bounded batches across polls.
 const fs = require('fs');
+const { createHash } = require('crypto');
 const path = require('path');
 const os = require('os');
 
@@ -20,9 +21,10 @@ const TAIL = 64 * 1024;
 const CACHE_LIMIT = 128;
 const REPLAY_IDLE_MS = 60 * 1000;
 const REPLAY_BUDGET = 1024 * 1024;
+const PENDING_LIMIT = 64 * 1024 * 1024;
 
-// Retain at most 128 transcripts and 8 MiB of tails. Recently polled unfinished
-// replays keep their slots; their pending records may span multiple polls.
+// Retain at most 128 transcripts, 8 MiB of tails and 64 MiB of pending records.
+// Recently polled unfinished replays keep their slots while within that budget.
 const cache = new Map();   // transcript path -> tail, file identity and turn state
 
 // Claude Code names a project directory after the working directory with every
@@ -81,11 +83,29 @@ function scan(text, previous = null) {
   return { state, dated: datedState };
 }
 
-// Yield after a bounded history batch, resuming only while metadata and the
-// tail still match. The read budget bounds I/O, not valid record size. Join each
-// record's bytes only once when it ends, preserving JSON and split UTF-8 bytes.
-function scanFrom(file, size, tail, replay = { position: 0, turn: null, pending: [], pendingBytes: 0 }) {
+function readFrom(file, start, end, consume) {
+  if (start === end) return end;
+  const buf = Buffer.alloc(Math.min(end - start, TAIL));
+  const fd = fs.openSync(file, 'r');
+  try {
+    while (start < end) {
+      const len = Math.min(buf.length, end - start);
+      if (fs.readSync(fd, buf, 0, len, start) !== len) throw new Error('short transcript read');
+      consume(buf.subarray(0, len));
+      start += len;
+    }
+  } finally { fs.closeSync(fd); }
+  return end;
+}
+
+// Yield after a bounded history batch. Join each record's bytes only when it
+// ends, preserving JSON and split UTF-8 bytes. Hash consumed bytes so growing
+// replays can verify a fixed prefix before publishing any reconstructed state.
+function scanFrom(file, size, tail, replay = {
+  position: 0, turn: null, pending: [], pendingBytes: 0, hash: createHash('sha256'),
+}, budget = REPLAY_BUDGET) {
   const consume = chunk => {
+    replay.hash.update(chunk);
     let start = 0;
     while (start < chunk.length) {
       const newline = chunk.indexOf(10, start);
@@ -104,31 +124,27 @@ function scanFrom(file, size, tail, replay = { position: 0, turn: null, pending:
   };
   const prefix = size - tail.length;
   if (replay.position < prefix) {
-    const end = Math.min(prefix, replay.position + REPLAY_BUDGET);
-    const buf = Buffer.alloc(Math.min(end - replay.position, TAIL));
-    const fd = fs.openSync(file, 'r');
-    try {
-      while (replay.position < end) {
-        const len = Math.min(buf.length, end - replay.position);
-        if (fs.readSync(fd, buf, 0, len, replay.position) !== len) throw new Error('short transcript read');
-        consume(buf.subarray(0, len));
-        replay.position += len;
-      }
-    } finally { fs.closeSync(fd); }
+    replay.position = readFrom(file, replay.position, Math.min(prefix, replay.position + budget), consume);
   }
   if (replay.position < prefix) return { complete: false, replay };
-  consume(tail);
-  return { complete: true, turn: scan(Buffer.concat(replay.pending, replay.pendingBytes).toString('utf8'), replay.turn) };
+  consume(tail.subarray(replay.position - prefix));
+  replay.position = size;
+  return { complete: true, replay,
+    turn: scan(Buffer.concat(replay.pending, replay.pendingBytes).toString('utf8'), replay.turn) };
 }
 
 // { finishedAt, inFlight } or null when it cannot be told. Cold or changed files
 // replay from the beginning: a matching old tail cannot prove an intact prefix.
 // Each poll reads at most 1 MiB of history plus a 64 KiB tail. Until replay
-// completes, report unknown rather than stale state. Metadata changes restart
-// pending replay, including ctime-only rewrites.
+// completes, report unknown rather than stale state. Growth verifies a fixed
+// snapshot across polls before catching up; other metadata changes restart replay.
 function turnState(sessionId, cwd) {
   const file = transcriptPath(sessionId, cwd);
   if (!file) return null;
+  const polledAt = Date.now();
+  for (const [candidate, entry] of cache) {
+    if (entry.replay && polledAt - entry.polledAt >= REPLAY_IDLE_MS) cache.delete(candidate);
+  }
   let st;
   try { st = fs.statSync(file); } catch { cache.delete(file); return null; }
   let tail;
@@ -143,16 +159,48 @@ function turnState(sessionId, cwd) {
     cache.set(file, hit);
     return hit.state;
   }
+  const growing = sameFile && st.size > hit.size;
+  const replay = sameVersion || growing ? hit && hit.replay : undefined;
+  if (growing && replay && !replay.snapshot) {
+    replay.snapshot = { size: hit.size, position: 0, hash: createHash('sha256') };
+  }
   let result;
   try {
-    result = scanFrom(file, st.size, tail, sameVersion ? hit.replay : undefined);
+    let budget = REPLAY_BUDGET;
+    const snapshot = replay && replay.snapshot;
+    if (snapshot) {
+      if (!snapshot.expected) {
+        const start = replay.position;
+        // Read to the frozen endpoint without retaining another tail buffer.
+        result = scanFrom(file, snapshot.size, Buffer.alloc(0), replay, budget);
+        budget -= replay.position - start;
+        if (result.complete) snapshot.expected = replay.hash.copy().digest('hex');
+      }
+      if (snapshot.expected) {
+        const start = snapshot.position;
+        snapshot.position = readFrom(file, start, Math.min(snapshot.size, start + budget),
+          chunk => snapshot.hash.update(chunk));
+        budget -= snapshot.position - start;
+        if (snapshot.position === snapshot.size) {
+          // Matching an old tail alone cannot rule out a rewritten prefix.
+          if (snapshot.hash.digest('hex') !== snapshot.expected) return null;
+          delete replay.snapshot;
+          result = scanFrom(file, st.size, tail, replay, budget);
+        } else result = { complete: false, replay };
+      }
+    } else result = scanFrom(file, st.size, tail, replay, budget);
   } catch { cache.delete(file); return null; }
   // when the file last grew: a session that has written since it asked for
   // something has moved on from asking
   const state = result.turn && result.turn.state ? { ...result.turn.state, writtenAt: st.mtimeMs } : null;
-  const polledAt = Date.now();
   cache.set(file, { tail, size: st.size, dev: st.dev, ino: st.ino, mtime: st.mtimeMs, ctime: st.ctimeMs,
-    state, replay: result.replay, polledAt });
+    state, replay: result.complete ? undefined : result.replay, polledAt });
+  let pendingBytes = 0;
+  for (const entry of cache.values()) pendingBytes += entry.replay ? entry.replay.pendingBytes : 0;
+  // Defer this replay when its retained record would exceed the shared budget.
+  // Replays exceeding the budget remain unknown and restart instead of growing
+  // process memory without limit. Other active replays can still finish.
+  if (pendingBytes > PENDING_LIMIT) cache.delete(file);
   if (cache.size > CACHE_LIMIT) {
     // Evict the oldest completed or idle entry. If every slot has a recently
     // polled unfinished replay, defer this newcomer instead of erasing progress.
