@@ -362,6 +362,83 @@ test('inactive transcript churn retains at most 128 sessions and 8 MiB of tail b
   assert.equal(cache.has(f.transcriptPath('inactive-999', cwd)), true);
 });
 
+test('unfinished records share a bounded cache byte budget and evicted replay recovers cold', t => {
+  let cache;
+  class ObservedMap extends Map {
+    constructor() { super(); cache = this; }
+  }
+  const f = fixture({ mapClass: ObservedMap });
+  const partial = JSON.stringify(assistant(20, 'tool_use')) + '\n'
+    + '{"type":"progress","padding":"' + 'x'.repeat(8 * 1024 * 1024);
+  const retainedBytes = () => [...cache.values()].reduce((bytes, entry) => bytes
+    + entry.tail.byteLength
+    + (entry.replay?.pending ?? []).reduce((sum, chunk) => sum + chunk.byteLength, 0), 0);
+  let peakBytes = 0;
+  let peakReadBytes = 0;
+  for (let session = 0; session < 16; session++) {
+    const sessionId = 'pending-memory-' + session;
+    f.write(sessionId, partial);
+    for (let poll = 0; poll < 7; poll++) {
+      const reads = f.reads.length;
+      assert.equal(f.turnState(sessionId, cwd), null);
+      const pollReads = f.reads.slice(reads);
+      const bytes = pollReads.reduce((sum, read) => sum + read.length, 0);
+      peakReadBytes = Math.max(peakReadBytes, bytes);
+      assert.ok(bytes <= 1024 * 1024 + 64 * 1024);
+      assert.ok(pollReads.every(read => read.length <= 64 * 1024));
+      peakBytes = Math.max(peakBytes, retainedBytes());
+    }
+  }
+  t.diagnostic(`16 unfinished records: peak ${peakBytes} retained bytes; ${cache.size} entries; peak ${peakReadBytes} bytes read per poll`);
+  assert.ok(peakBytes <= 64 * 1024 * 1024, 'tails and unfinished records must share a 64 MiB cache budget');
+  assert.equal(cache.has(f.transcriptPath('pending-memory-0', cwd)), false);
+  assert.equal(cache.has(f.transcriptPath('pending-memory-15', cwd)), true);
+  // Finishing an evicted record must reconstruct the out-of-tail high-water mark.
+  const writtenAt = f.write('pending-memory-0', partial + '"}\n'
+    + JSON.stringify(assistant(10, 'end_turn')) + '\n');
+  const reads = f.reads.length;
+  let state = null;
+  let polls = 0;
+  do {
+    state = f.turnState('pending-memory-0', cwd);
+    assert.ok(retainedBytes() <= 64 * 1024 * 1024);
+    assert.ok(++polls <= 10, 'an evicted replay must resolve when polled again');
+  } while (state === null);
+  assert.equal(f.reads[reads + 1].position, 0);
+  expectState(state, 20, true);
+  assert.equal(state.writtenAt, writtenAt);
+  t.diagnostic(`evicted replay recovered in ${polls} polls without accepting a late completion`);
+});
+
+test('a replay exceeding the entire byte budget stays unknown without evicting other sessions', t => {
+  let cache;
+  class ObservedMap extends Map {
+    constructor() { super(); cache = this; }
+  }
+  const f = fixture({ mapClass: ObservedMap });
+  f.write('small-neighbor', [assistant(30, 'end_turn')]);
+  const neighbor = f.turnState('small-neighbor', cwd);
+  expectState(neighbor, 30, false);
+  f.write('over-budget', JSON.stringify(assistant(20, 'tool_use')) + '\n'
+    + '{"type":"progress","padding":"' + 'x'.repeat(65 * 1024 * 1024));
+  for (let poll = 0; poll < 64; poll++) {
+    const reads = f.reads.length;
+    assert.equal(f.turnState('over-budget', cwd), null);
+    assert.ok(f.reads.slice(reads).reduce((bytes, read) => bytes + read.length, 0)
+      <= 1024 * 1024 + 64 * 1024);
+  }
+  assert.equal(cache.has(f.transcriptPath('over-budget', cwd)), false,
+    'a single oversized replay must not remain cached');
+  assert.equal(f.turnState('small-neighbor', cwd), neighbor);
+  const reads = f.reads.length;
+  assert.equal(f.turnState('over-budget', cwd), null);
+  assert.equal(f.reads[reads + 1].position, 0);
+  f.write('over-budget', [assistant(1, 'end_turn')]);
+  expectState(f.turnState('over-budget', cwd), 1, false);
+  assert.equal(f.turnState('small-neighbor', cwd), neighbor);
+  t.diagnostic('64 history batches: oversized replay discarded, cold retry began at byte zero, replacement recovered');
+});
+
 test('unchanged active polls retain ordering while evicted sessions are read cold and remain isolated', () => {
   const f = fixture();
   f.write('inactive', [assistant(1, 'end_turn')]);

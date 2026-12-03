@@ -19,12 +19,28 @@ const PROJECTS = path.join(os.homedir(), '.claude', 'projects');
 const DONE = new Set(['end_turn', 'stop_sequence', 'max_tokens', 'refusal']);
 const TAIL = 64 * 1024;
 const CACHE_LIMIT = 128;
+const CACHE_BYTES = 64 * 1024 * 1024;
 const REPLAY_BUDGET = 1024 * 1024;
 
-// Retain at most 8 MiB of tails. Incomplete records retain their bytes until
-// parsed; their size is determined by the transcript. Evicted sessions
-// reconstruct their high-water mark from the transcript.
+// Retain at most 8 MiB of tails and 64 MiB total, including unfinished records.
+// Evicted sessions reconstruct their high-water mark from the transcript. A
+// replay too large to retain stays unknown and retries cold; never skip its record.
 const cache = new Map();   // transcript path -> tail, file identity and turn state
+
+function remember(file, entry) {
+  entry.bytes = entry.tail.length + (entry.replay
+    ? entry.replay.pending.reduce((bytes, chunk) => bytes + chunk.length, 0) : 0);
+  // An entry that cannot fit must not evict every other session before itself.
+  if (entry.bytes > CACHE_BYTES) return;
+  cache.set(file, entry);
+  let bytes = 0;
+  for (const retained of cache.values()) bytes += retained.bytes;
+  for (const [oldest, retained] of cache) {
+    if (cache.size <= CACHE_LIMIT && bytes <= CACHE_BYTES) break;
+    bytes -= retained.bytes;
+    cache.delete(oldest);
+  }
+}
 
 // Claude Code names a project directory after the working directory with every
 // character that is not a letter or digit replaced by a dash.
@@ -95,7 +111,10 @@ function scanFrom(file, size, tail, replay = {
       const end = newline < 0 ? chunk.length : newline;
       // History reads reuse their buffer, so retain copies until the record ends.
       if (end > start) {
-        replay.pending.push(Buffer.from(chunk.subarray(start, end)));
+        // Unpooled copies make retained byte counts include the entire backing store.
+        const pending = Buffer.alloc(end - start);
+        chunk.copy(pending, 0, start, end);
+        replay.pending.push(pending);
       }
       if (newline < 0) break;
       replay.turn = scan(Buffer.concat(replay.pending).toString('utf8'), replay.turn);
@@ -192,9 +211,8 @@ function turnState(sessionId, cwd) {
   // when the file last grew: a session that has written since it asked for
   // something has moved on from asking
   const state = result.turn && result.turn.state ? { ...result.turn.state, writtenAt: st.mtimeMs } : null;
-  cache.set(file, { tail, size: st.size, dev: st.dev, ino: st.ino, mtime: st.mtimeMs, ctime: st.ctimeMs,
+  remember(file, { tail, size: st.size, dev: st.dev, ino: st.ino, mtime: st.mtimeMs, ctime: st.ctimeMs,
     state, replay: result.replay, verification });
-  if (cache.size > CACHE_LIMIT) cache.delete(cache.keys().next().value);
   return state;
 }
 
